@@ -1,0 +1,98 @@
+From 831b8aa06ac5077ee8e3fbb69fe3aae0a3255d7b Mon Sep 17 00:00:00 2001
+From: Nataliia Solomko <natalirs1985@gmail.com>
+Date: Tue, 8 Dec 2026 16:11:53 +0200
+Subject: [PATCH] det44: T9777: Remove deleted interfaces from DET44
+
+When a VPP interface was deleted, DET44 kept its inside or outside
+entry. VPP gives the freed index to the next new interface, which then
+had DET44 enabled without being configured for it. For example, after a
+bond rebuild the old inside vif's entry ended up on the bond's
+linux-cp tap. A recreated interface that got such an index could not be
+marked at all, because DET44 refuses an index it already lists.
+
+DET44 now removes the entry when its interface is deleted, the same way
+nat44-ed does, so a new interface that reuses the index starts without
+DET44.
+---
+ src/plugins/nat/det44/det44.c | 29 +++++++++++++++++++++++++++++
+ test/test_det44.py            | 17 +++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/src/plugins/nat/det44/det44.c b/src/plugins/nat/det44/det44.c
+index a96a3b804..e858608ed 100644
+--- a/src/plugins/nat/det44/det44.c
++++ b/src/plugins/nat/det44/det44.c
+@@ -443,6 +443,35 @@ out:
+   return 0;
+ }
+ 
++/* Remove a deleted interface from det44: VPP gives its index
++ * to the next new interface */
++static clib_error_t *
++det44_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
++{
++  det44_main_t *dm = &det44_main;
++  det44_interface_t *tmp, *i = 0;
++
++  if (is_add)
++    return 0;
++
++  pool_foreach (tmp, dm->interfaces)
++    {
++      if (tmp->sw_if_index == sw_if_index)
++	{
++	  i = tmp;
++	  break;
++	}
++    }
++
++  if (i && det44_interface_add_del (sw_if_index,
++				    det44_interface_is_inside (i), 1))
++    det44_log_err ("deleted interface %u del failed", sw_if_index);
++
++  return 0;
++}
++
++VNET_SW_INTERFACE_ADD_DEL_FUNCTION (det44_sw_interface_add_del);
++
+ /**
+  * @brief The 'det44-expire-walk' process's main loop.
+  *
+diff --git a/test/test_det44.py b/test/test_det44.py
+index 6283a6061..e5e037cee 100644
+--- a/test/test_det44.py
++++ b/test/test_det44.py
+@@ -7,6 +7,7 @@ import scapy.compat
+ from time import sleep
+ from config import config
+ from framework import VppTestCase
++from vpp_lo_interface import VppLoInterface
+ from vpp_papi import VppEnum
+ from ipfix import IPFIX, Set, Template, Data, IPFIXDecoder
+ from scapy.layers.inet import IP, TCP, UDP, ICMP
+@@ -1051,6 +1052,22 @@ class TestDET44(VppTestCase):
+         for p in capture:
+             self.assertEqual(p[IP].src, self.pg0.remote_ip4)
+ 
++        # A deleted interface leaves det44, so a new interface
++        # that reuses its index starts without det44
++        lo = VppLoInterface(self)
++        self.vapi.det44_interface_add_del_feature(
++            sw_if_index=lo.sw_if_index, is_add=1, is_inside=1
++        )
++        self.assertEqual(len(self.vapi.det44_interface_dump()), 1)
++        lo.remove_vpp_config()
++        self.assertEqual(len(self.vapi.det44_interface_dump()), 0)
++
++        lo_new = VppLoInterface(self)
++        self.assertEqual(lo_new.sw_if_index, lo.sw_if_index)
++        self.assertEqual(self.det44_features(lo_new), [])
++        self.assertEqual(len(self.vapi.det44_interface_dump()), 0)
++        lo_new.remove_vpp_config()
++
+     def test_plugin_disable_removes_features(self):
+         """DET44 plugin disable removes the interface features"""
+ 
+-- 
+2.51.0
+
