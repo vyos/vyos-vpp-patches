@@ -1,4 +1,4 @@
-From 831b8aa06ac5077ee8e3fbb69fe3aae0a3255d7b Mon Sep 17 00:00:00 2001
+From 427fcd6b9e51f112c6640c0df9ffe3d6d86a521a Mon Sep 17 00:00:00 2001
 From: Nataliia Solomko <natalirs1985@gmail.com>
 Date: Tue, 8 Dec 2026 16:11:53 +0200
 Subject: [PATCH] det44: T9777: Remove deleted interfaces from DET44
@@ -93,6 +93,3 @@ index 6283a6061..e5e037cee 100644
      def test_plugin_disable_removes_features(self):
          """DET44 plugin disable removes the interface features"""
  
--- 
-2.51.0
-
