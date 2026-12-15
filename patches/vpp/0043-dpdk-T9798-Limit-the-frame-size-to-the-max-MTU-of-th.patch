@@ -1,0 +1,47 @@
+From 0ef0aa5cccd66d17e71d39223dde5311b4eca0b1 Mon Sep 17 00:00:00 2001
+From: Nataliia Solomko <natalirs1985@gmail.com>
+Date: Fri, 11 Dec 2026 19:54:02 +0200
+Subject: [PATCH] dpdk: T9798: Limit the frame size to the max MTU of the NIC
+
+A NIC whose max MTU is lower than its max RX packet length, such as
+virtio with a host MTU, got an MTU above its limit. The device
+configuration failed, the RX/TX queue setup failed, and the NIC stayed
+in pmd-init-fail. The frame size is now limited to the max MTU of the
+NIC plus the smaller of the driver and the interface frame overheads,
+when the NIC reports a limit. This keeps both the NIC MTU and the L3
+MTU at or below the max MTU. A notice is logged when the device limits
+the MTU.
+---
+ src/plugins/dpdk/device/common.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/plugins/dpdk/device/common.c b/src/plugins/dpdk/device/common.c
+index 9de39b07f..f60584cc8 100644
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -175,6 +175,25 @@ dpdk_device_setup (dpdk_device_t * xd)
+     xd->max_supported_frame_size = clib_min (dev_info.max_rx_pktlen, buf_sz);
+   else
+     xd->max_supported_frame_size = dev_info.max_rx_pktlen;
++
++  /* max_rx_pktlen can be above the MTU limit of the NIC, e.g. virtio with
++   * a host MTU. An MTU above that limit fails the device configuration.
++   * UINT16_MAX means that the NIC has no limit. The smaller of the driver
++   * and the interface frame overheads keeps both the NIC MTU and the L3
++   * MTU at or below max_mtu */
++  if (dev_info.max_mtu != UINT16_MAX)
++    {
++      u32 fs = dev_info.max_mtu +
++	       clib_min (xd->driver_frame_overhead, hi->frame_overhead);
++      if (fs < xd->max_supported_frame_size)
++	{
++	  xd->max_supported_frame_size = fs;
++	  if (fs < ethernet_main.default_mtu + hi->frame_overhead)
++	    dpdk_log_notice (
++	      "[%u] MTU limited to %u by the device max MTU %u", xd->port_id,
++	      fs - hi->frame_overhead, dev_info.max_mtu);
++	}
++    }
+ #endif
+ 
+   max_frame_size = clib_min (xd->max_supported_frame_size,
