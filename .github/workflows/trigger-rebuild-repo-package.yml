@@ -48,7 +48,7 @@ jobs:
       PAT: ${{ secrets.PAT }}
 
   trigger-build-linux-kernel:
-    needs: trigger-build-vpp
+    needs: [get_repo_name, trigger-build-vpp]
     if: needs.get_repo_name.outputs.vpp_changed == 'true'
     uses: vyos/.github/.github/workflows/trigger-rebuild-repo-package.yml@production
     with:
