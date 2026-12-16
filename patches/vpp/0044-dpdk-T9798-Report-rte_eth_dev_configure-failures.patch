@@ -1,0 +1,26 @@
+From 407724ad0645a9d3500a1948111e194803bab84a Mon Sep 17 00:00:00 2001
+From: Nataliia Solomko <natalirs1985@gmail.com>
+Date: Tue, 15 Dec 2026 12:22:15 +0200
+Subject: [PATCH] dpdk: T9798: Report rte_eth_dev_configure() failures
+
+dpdk_device_setup() ignored the return value of rte_eth_dev_configure().
+A failed device configuration showed up only as RX/TX queue setup
+errors, which hid the real cause. The failure is now recorded as an
+interface error.
+---
+ src/plugins/dpdk/device/common.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/plugins/dpdk/device/common.c b/src/plugins/dpdk/device/common.c
+index f60584cc8..15314c807 100644
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -211,6 +211,8 @@ retry:
+       conf.intr_conf.rxq = 0;
+       goto retry;
+     }
++  if (rv < 0)
++    dpdk_device_error (xd, "rte_eth_dev_configure", rv);
+ 
+ #if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
+   rte_eth_dev_set_mtu (xd->port_id,
