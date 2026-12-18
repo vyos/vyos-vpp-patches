@@ -1,0 +1,69 @@
+From cef1c1e4da621ba68f4e331edc32f89bbd7344ef Mon Sep 17 00:00:00 2001
+From: Matthew Kobayashi <matthew@kobayashi.au>
+Date: Fri, 18 Dec 2026 19:29:47 +1000
+Subject: [PATCH] dpdk: T9840: Set minimum frame overhead for virtio drivers
+
+When a virtio NIC reports a constrained max_mtu (for example via QEMU host_mtu), rte_eth_dev_info.max_rx_pktlen remains fixed at VIRTIO_MAX_RX_PKTLEN (9728). Because max_rx_pktlen - max_mtu exceeds 2 * driver_frame_overhead, dpdk_lib_init() skips the PMD-derived overhead and falls back to the 26-byte default.
+
+However, DPDK's virtio PMD always computes max_rx_pkt_len as RTE_ETHER_HDR_LEN (14) + VLAN_TAG_LEN (4) + vtnet_hdr_size (12) + rxmode->mtu = 30 + mtu. With the 26-byte fallback, configuring no-multi-seg with small buffers (e.g. data-size 1500) or large host_mtu sets conf.rxmode.mtu = buf_sz - 26, causing virtio_dev_configure() to compute max_rx_pkt_len = buf_sz + 4 > buf_sz and rte_eth_rx_queue_setup() to fail with -EINVAL (-22).
+
+Allow dpdk_driver_t to specify a minimum driver_frame_overhead and set it to 30 bytes for net_virtio and net_virtio_user.
+---
+ src/plugins/dpdk/device/dpdk.h   | 1 +
+ src/plugins/dpdk/device/driver.c | 4 ++++
+ src/plugins/dpdk/device/init.c   | 5 +++++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/src/plugins/dpdk/device/dpdk.h b/src/plugins/dpdk/device/dpdk.h
+index 347418c..08b86a4 100644
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -124,6 +124,7 @@ typedef struct
+   u16 n_rx_desc;
+   u16 n_tx_desc;
+   u32 supported_flow_actions;
++  u8 driver_frame_overhead;
+   u32 enable_lsc_int : 1;
+   u32 enable_rxq_int : 1;
+   u32 disable_rx_scatter : 1;
+diff --git a/src/plugins/dpdk/device/driver.c b/src/plugins/dpdk/device/driver.c
+index 469a4b5..33f11c3 100644
+--- a/src/plugins/dpdk/device/driver.c
++++ b/src/plugins/dpdk/device/driver.c
+@@ -86,6 +86,8 @@ static dpdk_driver_t dpdk_drivers[] = {
+   {
+     .drivers = DPDK_DRIVERS ({ "net_virtio_user", "Virtio User" }),
+     .interface_name_prefix = "VirtioUser",
++    /* 14B Ethernet + 4B VLAN + 12B virtio_net_hdr_mrg_rxbuf */
++    .driver_frame_overhead = 30,
+   },
+   {
+     .drivers = DPDK_DRIVERS ({ "net_vhost", "VhostEthernet" }),
+@@ -125,6 +127,8 @@ static dpdk_driver_t dpdk_drivers[] = {
+     .interface_name_prefix = "GigabitEthernet",
+     .n_rx_desc = 256,
+     .n_tx_desc = 256,
++    /* 14B Ethernet + 4B VLAN + 12B virtio_net_hdr_mrg_rxbuf */
++    .driver_frame_overhead = 30,
+     .mq_mode_none = 1,
+     .enable_rxq_int = 1,
+   },
+diff --git a/src/plugins/dpdk/device/init.c b/src/plugins/dpdk/device/init.c
+index 06f5c55..6926644 100644
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -491,6 +491,11 @@ dpdk_lib_init (dpdk_main_t * dm)
+ 		      xd->port_id, di.min_mtu, di.max_mtu, di.min_rx_bufsize,
+ 		      di.max_rx_pktlen, di.max_lro_pkt_size);
+ #endif
++      /* Virtio PMDs report a fixed max_rx_pktlen even when max_mtu is
++       * constrained (e.g. host_mtu), so di.max_rx_pktlen - di.max_mtu is
++       * rejected above and we cannot rely on it alone for the overhead. */
++      if (dr && dr->driver_frame_overhead > xd->driver_frame_overhead)
++	xd->driver_frame_overhead = dr->driver_frame_overhead;
+       dpdk_log_debug ("[%u] driver frame overhead is %u", port_id,
+ 		      xd->driver_frame_overhead);
+ 
+-- 
+2.56.1
+
