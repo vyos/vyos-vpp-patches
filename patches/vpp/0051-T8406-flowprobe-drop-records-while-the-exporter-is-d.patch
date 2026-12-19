@@ -1,0 +1,43 @@
+From 1250fedeb116b12790e75f6367081b4066ae8761 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Sat, 12 Dec 2026 01:57:42 -0700
+Subject: [PATCH] T8406: flowprobe: drop records while the exporter is disabled
+
+Without an active timer the walker does not run, so nothing stops
+record collection when the collector is unset. Records were still
+buffered, and the last partly filled buffer, which the IPFIX process
+does not flush while the exporter is disabled, was sent to the next
+collector configured.
+
+Drop each record built while the exporter is disabled, together with
+any buffer pending on that worker.
+---
+ src/plugins/flowprobe/node.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index c6e144c04..e65b8c327 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -831,6 +831,21 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   u16 offset, start, record_len;
+   u16 header_size = flowprobe_get_headersize (exp);
+ 
++  /*
++   * The walker that stops record collection for a disabled exporter runs
++   * only with an active timer. Drop the record and anything buffered, which
++   * would otherwise wait for the next collector.
++   */
++  if (PREDICT_FALSE (ip_address_is_zero (&exp->ipfix_collector) ||
++		     ip_address_is_zero (&exp->src_address)))
++    {
++      b0 = fm->context[which].buffers_per_worker[my_cpu_number];
++      if (b0)
++	flowprobe_export_send (vm, b0, which);
++      flowprobe_entry_reset_counters (e);
++      return;
++    }
++
+   /* Before reading the offset: this may drop a buffer of the other family */
+   b0 = flowprobe_get_buffer (vm, which);
+   /* No available buffer, what to do... */

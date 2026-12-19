@@ -1,0 +1,609 @@
+From 4105c9182b738b7758b561c3efa5fb7f8ef0e0ca Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 12:37:28 -0700
+Subject: [PATCH] tests: T8406: flowprobe IPv6 collector support validation
+
+---
+ test/test_flowprobe.py    | 420 ++++++++++++++++++++++++++++++++++++++
+ test/test_ipfix_export.py | 148 +++++++++++++-
+ 2 files changed, 567 insertions(+), 1 deletion(-)
+
+diff --git a/test/test_flowprobe.py b/test/test_flowprobe.py
+index bf77f1549..aa2c77939 100644
+--- a/test/test_flowprobe.py
++++ b/test/test_flowprobe.py
+@@ -166,6 +166,18 @@ class VppCFLOW(VppObject):
+         return templates
+ 
+ 
++class VppCFLOW6(VppCFLOW):
++    """CFLOW object exporting to the test's IPv6 collector"""
++
++    def enable_exporter(self):
++        self._test.vapi.set_ipfix_exporter(
++            collector_address=self._test.collector.remote_ip6,
++            src_address=self._test.collector.local_ip6,
++            path_mtu=self._mtu,
++            template_interval=self._timeout,
++        )
++
++
+ class MethodHolder(VppTestCase):
+     """Flow-per-packet plugin: test L2, IP4, IP6 reporting"""
+ 
+@@ -1620,5 +1632,413 @@ class ReenableFP(MethodHolder):
+         self.logger.info("FFP_TEST_FINISH_0001")
+ 
+ 
++@tag_run_solo
++@tag_fixme_vpp_workers
++@tag_fixme_debian11
++@unittest.skipIf(
++    "flowprobe" in config.excluded_plugins, "Exclude Flowprobe plugin tests"
++)
++class CollectorIP6(MethodHolder):
++    """Export to an IPv6 collector"""
++
++    @classmethod
++    def setUpClass(cls):
++        super(CollectorIP6, cls).setUpClass()
++        try:
++            # pg5 and pg6 carry the IPv6 datapath traffic
++            cls.pg3.config_ip6()
++            cls.pg3.resolve_ndp()
++            cls.pg3.disable_ipv6_ra()
++            cls.collector = cls.pg3
++        except Exception:
++            super(CollectorIP6, cls).tearDownClass()
++            raise
++
++    @classmethod
++    def tearDownClass(cls):
++        super(CollectorIP6, cls).tearDownClass()
++
++    def verify_ip6_export(self, p):
++        """IPFIX message to the IPv6 collector with valid headers"""
++        self.assertEqual(p[IPv6].version, 6)
++        self.assertEqual(p[IPv6].tc, 0)
++        self.assertEqual(p[IPv6].fl, 0)
++        self.assertEqual(p[IPv6].nh, 17)
++        self.assertEqual(p[IPv6].src, self.collector.local_ip6)
++        self.assertEqual(p[IPv6].dst, self.collector.remote_ip6)
++        self.assertEqual(p[IPv6].plen, len(p[IPv6].payload))
++        self.assertEqual(p[UDP].len, len(p[UDP]))
++        # mandatory over IPv6 even though udp-checksum is not configured
++        self.assertNotEqual(p[UDP].chksum, 0)
++        self.assert_checksum_valid(p, "UDP")
++        self.assertEqual(p[IPFIX].version, 10)
++        self.assertEqual(p[IPFIX].length, len(p[IPFIX]))
++        self.assertEqual(p[IPFIX].observationDomainID, 1)
++
++    def verify_ip4_export(self, p):
++        """IPFIX message to the IPv4 collector with valid headers"""
++        self.assertEqual(p[IP].version, 4)
++        self.assertEqual(p[IP].proto, 17)
++        self.assertEqual(p[IP].src, self.pg0.local_ip4)
++        self.assertEqual(p[IP].dst, self.pg0.remote_ip4)
++        self.assertEqual(p[IP].len, len(p[IP]))
++        self.assert_ip_checksum_valid(p)
++        self.assertEqual(p[UDP].len, len(p[UDP]))
++        self.assertEqual(p[IPFIX].version, 10)
++        self.assertEqual(p[IPFIX].length, len(p[IPFIX]))
++        self.assertEqual(p[IPFIX].observationDomainID, 1)
++
++    def wait_for_templates(self, intf, count, timeout=5):
++        """Return the IPFIX packets captured on intf once count templates are in"""
++        deadline = time.time() + timeout
++        while True:
++            cap = intf._get_capture(1)
++            pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
++            if len([p for p in pkts if p.haslayer(Template)]) >= count:
++                return pkts
++            if time.time() > deadline:
++                self.fail("%d templates not received on %s" % (count, intf.name))
++            self.sleep(0.2)
++
++    def ip4_flows(self, first_sport, count):
++        """count one-packet flows, pg7 to pg8"""
++        return [
++            (
++                Ether(dst=self.pg7.local_mac, src=self.pg7.remote_mac)
++                / IP(src=self.pg7.remote_ip4, dst=self.pg8.remote_ip4)
++                / UDP(sport=first_sport + i, dport=4321)
++                / Raw(b"\xa5" * 100)
++            )
++            for i in range(count)
++        ]
++
++    def add_route_9001(self):
++        route = VppIpRoute(
++            self,
++            "9.0.0.0",
++            24,
++            [VppRoutePath(self.pg8._remote_hosts[0].ip4, self.pg8.sw_if_index)],
++        )
++        route.add_vpp_config()
++
++    def flow_packets(self):
++        return [
++            (
++                Ether(dst=self.pg7.local_mac, src=self.pg7.remote_mac)
++                / IP(src=self.pg7.remote_ip4, dst="9.0.0.100")
++                / TCP(sport=1234, dport=4321, flags=80)
++                / Raw(b"\xa5" * 100)
++            )
++        ]
++
++    def test_ip6_collector(self):
++        """templates and data records reach an IPv6 collector"""
++        self.pg_enable_capture(self.pg_interfaces)
++
++        # No timers: flowprobe sizes its state tables for the first mode used
++        ipfix = VppCFLOW6(test=self, intf="pg8", datapath="ip4")
++        ipfix.add_vpp_config()
++        try:
++            self.add_route_9001()
++
++            ipfix_decoder = IPFIXDecoder()
++            p = self.wait_for_cflow_packet(self.collector, 2, 5)
++            self.verify_ip6_export(p)
++            ipfix_decoder.add_template(p.getlayer(Template))
++            template_id = p[Template].templateID
++
++            self.pkts = self.flow_packets()
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.vapi.ipfix_flush()
++
++            cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++            self.verify_ip6_export(cflow)
++            record = ipfix_decoder.decode_data_set(cflow.getlayer(Set))[0]
++            self.assertEqual(inet_ntop(socket.AF_INET, record[8]), self.pg7.remote_ip4)
++            self.assertEqual(inet_ntop(socket.AF_INET, record[12]), "9.0.0.100")
++            self.assertEqual(int(binascii.hexlify(record[2]), 16), 1)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def check_variant(self, datapath, layer):
++        """Flows of one variant and record layer set reach the IPv6 collector"""
++        intf = {"l2": "pg2", "ip4": "pg8", "ip6": "pg6"}[datapath]
++        traffic = {"l2": ["v4", "v6"], "ip4": ["v4"], "ip6": ["v6"]}[datapath]
++
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = VppCFLOW6(test=self, intf=intf, datapath=datapath, layer=layer)
++        ipfix.add_vpp_config()
++        try:
++            self.check_variant_records(datapath, layer, traffic)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def check_variant_records(self, datapath, layer, traffic):
++        src_if, dst_if = {
++            "l2": (self.pg1, self.pg2),
++            "ip4": (self.pg7, self.pg8),
++            "ip6": (self.pg5, self.pg6),
++        }[datapath]
++        # The L2 datapath has a template for non-IP flows if l2 is recorded and
++        # one each for IPv4 and IPv6 flows if l3 or l4 is, in this order
++        ip_templates = datapath != "l2" or "l3" in layer or "l4" in layer
++        if datapath != "l2":
++            n_templates = 1
++        else:
++            n_templates = ("l2" in layer) + 2 * ip_templates
++
++        decoder = IPFIXDecoder()
++        template_ids = []
++        for _ in range(n_templates):
++            p = self.wait_for_cflow_packet(self.collector, 2, 5)
++            self.verify_ip6_export(p)
++            decoder.add_template(p.getlayer(Template))
++            template_ids.append(p[Template].templateID)
++
++        field_count = TMPL_COMMON_FIELD_COUNT
++        if "l2" in layer:
++            field_count += TMPL_L2_FIELD_COUNT
++        if "l3" in layer:
++            field_count += TMPL_L3_FIELD_COUNT
++        if "l4" in layer:
++            field_count += TMPL_L4_FIELD_COUNT
++
++        for ip_ver in traffic:
++            fields = {2: "packets"}
++            if "l2" in layer:
++                fields[256] = 8 if ip_ver == "v4" else 56710
++            if "l3" in layer:
++                fields[4] = 17
++                fields[8 if ip_ver == "v4" else 27] = "src_ip"
++                fields[12 if ip_ver == "v4" else 28] = "dst_ip"
++            if "l4" in layer:
++                fields[7] = "sport"
++                fields[11] = "dport"
++
++            self.create_stream(
++                src_if=src_if, dst_if=dst_if, packets=1, size=200, ip_ver=ip_ver
++            )
++            self.pg_enable_capture([self.collector])
++            capture = self.send_packets(src_if=src_if, dst_if=dst_if)
++            self.vapi.ipfix_flush()
++
++            if datapath == "l2" and ip_templates:
++                template_id = template_ids[-2 if ip_ver == "v4" else -1]
++            else:
++                template_id = template_ids[0]
++            cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++            self.verify_ip6_export(cflow)
++            records = decoder.decode_data_set(cflow.getlayer(Set))
++            self.assertEqual(len(records), 1)
++            # The helper skips every check for a record with a zero interface
++            self.assertEqual(
++                int(binascii.hexlify(records[0][10]), 16), src_if.sw_if_index
++            )
++            self.assertEqual(
++                int(binascii.hexlify(records[0][14]), 16), dst_if.sw_if_index
++            )
++            self.verify_cflow_data_detail(
++                decoder,
++                capture,
++                cflow,
++                fields,
++                ip_ver=ip_ver,
++                field_count=field_count,
++            )
++
++    def test_ip6_collector_variants(self):
++        """every flow variant and record layer set reaches an IPv6 collector"""
++        for datapath in ("ip4", "ip6", "l2"):
++            for layer in ("l3", "l2 l3 l4", "l2", "l4"):
++                with self.subTest(datapath=datapath, layer=layer):
++                    self.check_variant(datapath, layer)
++
++    def test_collector_family_change(self):
++        """records buffered for IPv4 are not sent to an IPv6 collector"""
++        err = (
++            "/err/flowprobe-output-l2/Export buffers dropped on collector family change"
++        )
++        self.pg_enable_capture(self.pg_interfaces)
++
++        # No timers: records wait in the buffer until it is flushed
++        ipfix = VppCFLOW(test=self, intf="pg8", datapath="ip4")
++        ipfix.add_vpp_config()
++        try:
++            self.add_route_9001()
++            dropped = self.statistics.get_err_counter(err)
++
++            self.pkts = self.flow_packets()
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++
++            # Move to the IPv6 collector while the record is still buffered
++            VppCFLOW6.enable_exporter(ipfix)
++            self.vapi.ipfix_flush()
++            self.sleep(1, "wait for the flush")
++
++            # Unless a periodic flush got it out to IPv4 first, it was dropped
++            cap = self.pg0._get_capture(1)
++            v4_data = [
++                p
++                for p in (cap.res if cap else [])
++                if p.haslayer(Set) and p[Set].setID >= 256
++            ]
++            self.assertEqual(
++                len(v4_data) + self.statistics.get_err_counter(err) - dropped, 1
++            )
++
++            # Only the IPv6 template: nothing went out with a mis-sized header
++            p = self.collector.get_capture(1, timeout=2)[0]
++            self.verify_ip6_export(p)
++            self.assertTrue(p.haslayer(Template))
++            ipfix_decoder = IPFIXDecoder()
++            ipfix_decoder.add_template(p.getlayer(Template))
++            template_id = p[Template].templateID
++
++            # New records go to the IPv6 collector
++            self.pg_enable_capture([self.collector])
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.vapi.ipfix_flush()
++            cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++            self.verify_ip6_export(cflow)
++            record = ipfix_decoder.decode_data_set(cflow.getlayer(Set))[0]
++            self.assertEqual(inet_ntop(socket.AF_INET, record[8]), self.pg7.remote_ip4)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def decode_sports(self, pkts, verify):
++        """Verify IPFIX packets of one collector and return the exported sports"""
++        decoder = IPFIXDecoder()
++        for p in pkts:
++            verify(p)
++            if p.haslayer(Template):
++                decoder.add_template(p.getlayer(Template))
++        sports = []
++        for p in pkts:
++            if p.haslayer(Data):
++                for record in decoder.decode_data_set(p.getlayer(Set)):
++                    sports.append(int(binascii.hexlify(record[7]), 16))
++        return sports
++
++    def test_collector_family_switch(self):
++        """IPv4 to IPv6 to IPv4 collector switches with records in flight"""
++        err = (
++            "/err/flowprobe-output-l2/Export buffers dropped on collector family change"
++        )
++        n_flows = 40
++        bursts = {"v4 before": 10000, "v6": 20000, "v4 after": 30000}
++
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = VppCFLOW(test=self, intf="pg8", datapath="ip4", layer="l2 l3 l4")
++        ipfix.add_vpp_config()
++        try:
++            self.wait_for_templates(self.pg0, 1)
++            dropped = self.statistics.get_err_counter(err)
++
++            # Each burst fills some export packets and leaves records buffered
++            self.pkts = self.ip4_flows(bursts["v4 before"], n_flows)
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++
++            VppCFLOW6.enable_exporter(ipfix)
++            self.pkts = self.ip4_flows(bursts["v6"], n_flows)
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.wait_for_templates(self.collector, 1)
++
++            ipfix.enable_exporter()
++            self.pkts = self.ip4_flows(bursts["v4 after"], n_flows)
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.vapi.ipfix_flush()
++
++            # The template is sent again to the IPv4 collector after the switch
++            v4_pkts = self.wait_for_templates(self.pg0, 2)
++            cap = self.collector._get_capture(1)
++            v6_pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
++            self.assertFalse([p for p in v4_pkts if p.haslayer(IPv6)])
++
++            v4_sports = self.decode_sports(v4_pkts, self.verify_ip4_export)
++            v6_sports = self.decode_sports(v6_pkts, self.verify_ip6_export)
++
++            def burst(name):
++                return set(range(bursts[name], bursts[name] + n_flows))
++
++            # No record twice, and none to a collector that was not configured
++            self.assertEqual(len(v4_sports), len(set(v4_sports)))
++            self.assertEqual(len(v6_sports), len(set(v6_sports)))
++            self.assertTrue(set(v4_sports) <= burst("v4 before") | burst("v4 after"))
++            self.assertTrue(set(v6_sports) <= burst("v6"))
++            self.assertTrue(burst("v4 after") <= set(v4_sports))
++
++            # Records still buffered at a switch are dropped, and only those
++            lost = len(burst("v4 before") - set(v4_sports)) + len(
++                burst("v6") - set(v6_sports)
++            )
++            n_dropped = self.statistics.get_err_counter(err) - dropped
++            self.assertLessEqual(n_dropped, 2)
++            self.assertEqual(lost > 0, n_dropped > 0)
++            self.assertGreater(len(set(v4_sports) & burst("v4 before")), 0)
++            self.assertGreater(len(v6_sports), 0)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def test_ip6_collector_disable(self):
++        """an IPv6 collector is disabled and enabled again"""
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = VppCFLOW6(test=self, intf="pg8", datapath="ip4")
++        ipfix.add_vpp_config()
++        try:
++            self.wait_for_templates(self.collector, 1)
++
++            def disabled(how):
++                if how == "api":
++                    self.vapi.set_ipfix_exporter(
++                        collector_address="::",
++                        src_address=self.collector.local_ip6,
++                        path_mtu=1024,
++                        template_interval=100,
++                    )
++                else:
++                    self.vapi.cli("set ipfix exporter collector 0.0.0.0")
++                exp = self.vapi.ipfix_exporter_dump()[0]
++                self.assertTrue(exp.collector_address.is_unspecified)
++
++                # Neither templates nor data while disabled, buffered or new
++                self.pg_enable_capture([self.pg0, self.collector])
++                self.pkts = self.ip4_flows(40000, 40)
++                self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++                self.vapi.ipfix_flush()
++                self.sleep(2, "wait for anything sent while disabled")
++                self.pg0.assert_nothing_captured(
++                    filter_out_fn=lambda p: not p.haslayer(IPFIX)
++                )
++                self.collector.assert_nothing_captured(
++                    filter_out_fn=lambda p: not p.haslayer(IPFIX)
++                )
++
++            def enabled():
++                self.pg_enable_capture([self.collector])
++                VppCFLOW6.enable_exporter(ipfix)
++                pkts = self.wait_for_templates(self.collector, 1)
++                decoder = IPFIXDecoder()
++                for p in pkts:
++                    self.verify_ip6_export(p)
++                    if p.haslayer(Template):
++                        decoder.add_template(p.getlayer(Template))
++                        template_id = p[Template].templateID
++                self.pg_enable_capture([self.collector])
++                self.pkts = self.ip4_flows(50000, 1)
++                self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++                self.vapi.ipfix_flush()
++                cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++                self.verify_ip6_export(cflow)
++                records = decoder.decode_data_set(cflow.getlayer(Set))
++                self.assertIn(50000, [int(binascii.hexlify(r[7]), 16) for r in records])
++
++            disabled("api")
++            enabled()
++            disabled("cli")
++            enabled()
++        finally:
++            ipfix.remove_vpp_config()
++
++
+ if __name__ == "__main__":
+     unittest.main(testRunner=VppTestRunner)
+diff --git a/test/test_ipfix_export.py b/test/test_ipfix_export.py
+index 7cdc14033..ca1974519 100644
+--- a/test/test_ipfix_export.py
++++ b/test/test_ipfix_export.py
+@@ -1,6 +1,8 @@
+ #!/usr/bin/env python3
+ from framework import VppTestCase
+-from ipaddress import IPv4Address
++from ipaddress import IPv4Address, IPv6Address
++from vpp_ip_route import VppIpTable
++from vpp_papi_exceptions import CliFailedCommandError
+ 
+ 
+ class TestIpfixExporter(VppTestCase):
+@@ -182,3 +184,147 @@ class TestIpfixExporter(VppTestCase):
+         self.verify_exporter_detail(
+             exp, IPv4Address(self.pg1.remote_ip4), IPv4Address(self.pg0.local_ip4)
+         )
++
++    def test_exporter_ip6(self):
++        """IPv6 collector on the exporter at index 0"""
++
++        mtu = 1400
++        interval = 20
++
++        self.vapi.set_ipfix_exporter(
++            collector_address=self.pg1.remote_ip6,
++            src_address=self.pg0.local_ip6,
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.verify_exporter_detail(
++            exp, IPv6Address(self.pg1.remote_ip6), IPv6Address(self.pg0.local_ip6)
++        )
++        self.assert_equal(exp.vrf_id, 0)
++
++        # Collector and source must share an address family
++        with self.vapi.assert_negative_api_retval():
++            self.vapi.set_ipfix_exporter(
++                collector_address=self.pg1.remote_ip6,
++                src_address=self.pg0.local_ip4,
++                path_mtu=mtu,
++                template_interval=interval,
++            )
++
++        # A zero collector disables the exporter whatever its family
++        self.vapi.set_ipfix_exporter(
++            collector_address="::",
++            src_address="0.0.0.0",
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.collector_address, IPv4Address("0.0.0.0"))
++
++        # IPv4 keeps working after IPv6 was used
++        self.vapi.set_ipfix_exporter(
++            collector_address=self.pg1.remote_ip4,
++            src_address=self.pg0.local_ip4,
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.verify_exporter_detail(
++            exp, IPv4Address(self.pg1.remote_ip4), IPv4Address(self.pg0.local_ip4)
++        )
++
++        self.vapi.set_ipfix_exporter(
++            collector_address="0.0.0.0",
++            src_address="0.0.0.0",
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++
++    def test_exporter_ip6_vrf(self):
++        """IPv6 collector in a non-default table, API and CLI"""
++
++        # Only an IPv6 table 10 exists, so an IPv4 lookup of it must fail
++        table = VppIpTable(self, 10, is_ip6=1)
++        table.add_vpp_config()
++
++        self.vapi.set_ipfix_exporter(
++            collector_address=self.pg1.remote_ip6,
++            src_address=self.pg0.local_ip6,
++            vrf_id=10,
++            path_mtu=1400,
++            template_interval=20,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.collector_address, IPv6Address(self.pg1.remote_ip6))
++        self.assert_equal(exp.vrf_id, 10)
++        exporters = list(self.vapi.vpp.details_iter(self.vapi.ipfix_all_exporter_get))
++        exp = [
++            e
++            for e in exporters
++            if e.collector_address == IPv6Address(self.pg1.remote_ip6)
++        ][0]
++        self.assert_equal(exp.vrf_id, 10)
++
++        with self.vapi.assert_negative_api_retval():
++            self.vapi.set_ipfix_exporter(
++                collector_address=self.pg1.remote_ip4,
++                src_address=self.pg0.local_ip4,
++                vrf_id=10,
++                path_mtu=1400,
++                template_interval=20,
++            )
++        with self.vapi.assert_negative_api_retval():
++            self.vapi.set_ipfix_exporter(
++                collector_address=self.pg1.remote_ip6,
++                src_address=self.pg0.local_ip6,
++                vrf_id=11,
++                path_mtu=1400,
++                template_interval=20,
++            )
++
++        # A rejected create of a new exporter leaves none behind
++        def n_exporters():
++            return len(
++                list(self.vapi.vpp.details_iter(self.vapi.ipfix_all_exporter_get))
++            )
++
++        before = n_exporters()
++        for _ in range(3):
++            with self.vapi.assert_negative_api_retval():
++                self.vapi.ipfix_exporter_create_delete(
++                    collector_address=self.pg2.remote_ip6,
++                    src_address=self.pg0.local_ip6,
++                    vrf_id=11,
++                    path_mtu=1400,
++                    template_interval=20,
++                    is_create=True,
++                )
++        self.assertEqual(n_exporters(), before)
++
++        self.vapi.cli("set ipfix exporter collector 0.0.0.0")
++        reply = self.vapi.cli(
++            "set ipfix exporter collector %s src %s fib-id 10"
++            % (self.pg1.remote_ip6, self.pg0.local_ip6)
++        )
++        self.assertIn(self.pg1.remote_ip6, reply)
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.collector_address, IPv6Address(self.pg1.remote_ip6))
++        self.assert_equal(exp.src_address, IPv6Address(self.pg0.local_ip6))
++        self.assert_equal(exp.vrf_id, 10)
++
++        with self.assertRaises(CliFailedCommandError):
++            self.vapi.cli(
++                "set ipfix exporter collector %s src %s fib-id 11"
++                % (self.pg1.remote_ip6, self.pg0.local_ip6)
++            )
++        with self.assertRaises(CliFailedCommandError):
++            self.vapi.cli(
++                "set ipfix exporter collector %s src %s fib-id 10"
++                % (self.pg1.remote_ip4, self.pg0.local_ip4)
++            )
++
++        reply = self.vapi.cli("set ipfix exporter collector ::")
++        self.assertIn("disabled", reply)
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.vrf_id, 0xFFFFFFFF)
