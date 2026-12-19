@@ -1,0 +1,737 @@
+From 21e8560b715d97b96e84a7eaed9cf15a78365020 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 12:27:52 -0700
+Subject: [PATCH] T8406: Flowprobe IPFIX: export to an IPv6 collector
+
+The exporter API decoded the collector as IPv4 whatever the message
+carried, the CLI parsed only IPv4, and the table ID was looked up among
+IPv4 tables only. flowprobe built IPv4 headers unconditionally.
+
+Now:
+- API and CLI accept an IPv6 collector, reject an unknown address family
+  and resolve the table ID in the collector's family. A zero collector
+  still disables the exporter.
+- A create request is validated before a new exporter is allocated, so a
+  rejected one no longer leaves an exporter behind.
+- flowprobe sends IPv6 templates and data with a UDP checksum (RFC 8200),
+  routed in the collector's current table.
+- Buffered data started for the other collector family, or flushed while
+  the exporter is disabled, is dropped instead of sent.
+
+IPv4 export is unchanged on the wire. Other IPFIX exporter users (NAT
+logging, classify, iOAM) do not support an IPv6 collector.
+
+Inspired-by the code changes in PR #53 authored by Andrii Melnychenko
+---
+ src/plugins/flowprobe/flowprobe.c   |  68 ++++++++----
+ src/plugins/flowprobe/flowprobe.h   |   2 +
+ src/plugins/flowprobe/node.c        | 159 +++++++++++++++++++++-------
+ src/vnet/ipfix-export/flow_api.c    | 115 ++++++++++----------
+ src/vnet/ipfix-export/flow_report.c |  46 +++++---
+ 5 files changed, 257 insertions(+), 133 deletions(-)
+
+diff --git a/src/plugins/flowprobe/flowprobe.c b/src/plugins/flowprobe/flowprobe.c
+index ee0a8eb8a..64611c1ba 100644
+--- a/src/plugins/flowprobe/flowprobe.c
++++ b/src/plugins/flowprobe/flowprobe.c
+@@ -229,7 +229,8 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+ 				   u16 collector_port,
+ 				   flowprobe_variant_t which)
+ {
+-  ip4_header_t *ip;
++  ip4_header_t *ip = 0;
++  ip6_header_t *ip6 = 0;
+   udp_header_t *udp;
+   ipfix_message_header_t *h;
+   ipfix_set_header_t *s;
+@@ -237,8 +238,10 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+   ipfix_field_specifier_t *f;
+   ipfix_field_specifier_t *first_field;
+   u8 *rewrite = 0;
+-  ip4_ipfix_template_packet_t *tp;
+   u32 field_count = 0;
++  bool is_ip6 = ip_addr_version (&exp->ipfix_collector) == AF_IP6;
++  u32 packet_size = is_ip6 ? sizeof (ip6_ipfix_template_packet_t) :
++			     sizeof (ip4_ipfix_template_packet_t);
+   flow_report_stream_t *stream;
+   flowprobe_main_t *fm = &flowprobe_main;
+   flowprobe_record_t flags = fr->opaque.as_uword;
+@@ -272,27 +275,43 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+     field_count += flowprobe_template_l4_field_count ();
+ 
+   /* allocate rewrite space */
+-  vec_validate_aligned
+-    (rewrite, sizeof (ip4_ipfix_template_packet_t)
+-     + field_count * sizeof (ipfix_field_specifier_t) - 1,
+-     CLIB_CACHE_LINE_BYTES);
+-
+-  tp = (ip4_ipfix_template_packet_t *) rewrite;
+-  ip = (ip4_header_t *) & tp->ip4;
+-  udp = (udp_header_t *) (ip + 1);
++  vec_validate_aligned (
++    rewrite, packet_size + field_count * sizeof (ipfix_field_specifier_t) - 1,
++    CLIB_CACHE_LINE_BYTES);
++
++  if (is_ip6)
++    {
++      ip6 = &((ip6_ipfix_template_packet_t *) rewrite)->ip6;
++      udp = (udp_header_t *) (ip6 + 1);
++
++      ip6->ip_version_traffic_class_and_flow_label =
++	clib_host_to_net_u32 (6 << 28);
++      ip6->hop_limit = 254;
++      ip6->protocol = IP_PROTOCOL_UDP;
++      ip6->src_address = exp->src_address.ip.ip6;
++      ip6->dst_address = exp->ipfix_collector.ip.ip6;
++      udp->length = clib_host_to_net_u16 (vec_len (rewrite) - sizeof (*ip6));
++    }
++  else
++    {
++      ip = &((ip4_ipfix_template_packet_t *) rewrite)->ip4;
++      udp = (udp_header_t *) (ip + 1);
++
++      ip->ip_version_and_header_length = 0x45;
++      ip->ttl = 254;
++      ip->protocol = IP_PROTOCOL_UDP;
++      ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
++      ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
++      udp->length = clib_host_to_net_u16 (vec_len (rewrite) - sizeof (*ip));
++    }
++
+   h = (ipfix_message_header_t *) (udp + 1);
+   s = (ipfix_set_header_t *) (h + 1);
+   t = (ipfix_template_header_t *) (s + 1);
+   first_field = f = (ipfix_field_specifier_t *) (t + 1);
+ 
+-  ip->ip_version_and_header_length = 0x45;
+-  ip->ttl = 254;
+-  ip->protocol = IP_PROTOCOL_UDP;
+-  ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
+-  ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
+   udp->src_port = clib_host_to_net_u16 (stream->src_port);
+   udp->dst_port = clib_host_to_net_u16 (collector_port);
+-  udp->length = clib_host_to_net_u16 (vec_len (rewrite) - sizeof (*ip));
+ 
+   /* FIXUP: message header export_time */
+   /* FIXUP: message header sequence_number */
+@@ -310,10 +329,6 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+   if (collect_l4)
+     f = flowprobe_template_l4_fields (f);
+ 
+-  /* Back to the template packet... */
+-  ip = (ip4_header_t *) & tp->ip4;
+-  udp = (udp_header_t *) (ip + 1);
+-
+   ASSERT (f - first_field);
+   /* Field count in this template */
+   t->id_count = ipfix_id_count (fr->template_id, f - first_field);
+@@ -327,8 +342,16 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+   /* message length in octets */
+   h->version_length = version_length ((u8 *) f - (u8 *) h);
+ 
+-  ip->length = clib_host_to_net_u16 ((u8 *) f - (u8 *) ip);
+-  ip->checksum = ip4_header_checksum (ip);
++  if (is_ip6)
++    {
++      /* The UDP checksum is filled in when the template is sent */
++      ip6->payload_length = clib_host_to_net_u16 ((u8 *) f - (u8 *) udp);
++    }
++  else
++    {
++      ip->length = clib_host_to_net_u16 ((u8 *) f - (u8 *) ip);
++      ip->checksum = ip4_header_checksum (ip);
++    }
+ 
+   return rewrite;
+ }
+@@ -1451,6 +1474,7 @@ flowprobe_init (vlib_main_t * vm)
+       vec_validate (fm->context[i].frames_per_worker, num_threads - 1);
+       vec_validate (fm->context[i].next_record_offset_per_worker,
+ 		    num_threads - 1);
++      vec_validate (fm->context[i].header_size_per_worker, num_threads - 1);
+     }
+ 
+   fm->active_timer = FLOWPROBE_TIMER_ACTIVE;
+diff --git a/src/plugins/flowprobe/flowprobe.h b/src/plugins/flowprobe/flowprobe.h
+index 1fde5f944..eabceb437 100644
+--- a/src/plugins/flowprobe/flowprobe.h
++++ b/src/plugins/flowprobe/flowprobe.h
+@@ -75,6 +75,8 @@ typedef struct
+   vlib_frame_t **frames_per_worker;
+   /** next record offset, per worker thread */
+   u16 *next_record_offset_per_worker;
++  /** header space reserved in the buffer under construction, per worker */
++  u16 *header_size_per_worker;
+ } flowprobe_protocol_context_t;
+ 
+ typedef struct __attribute__ ((aligned (8))) {
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index 03511689d..c2083e213 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -114,7 +114,8 @@ vlib_node_registration_t flowprobe_flush_l2_node;
+ _(COLLISION, "Hash table collisions")		\
+ _(BUFFER, "Buffer allocation error")		\
+ _(EXPORTED_PACKETS, "Exported packets")		\
+-_(INPATH, "Exported packets in path")
++_(INPATH, "Exported packets in path")		\
++_(COLLECTOR_AF_CHANGED, "Export buffers dropped on collector family change")
+ 
+ typedef enum
+ {
+@@ -539,10 +540,14 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
+ }
+ 
+ static u16
+-flowprobe_get_headersize (void)
++flowprobe_get_headersize (const ipfix_exporter_t *exp)
+ {
+-  return sizeof (ip4_header_t) + sizeof (udp_header_t) +
+-    sizeof (ipfix_message_header_t) + sizeof (ipfix_set_header_t);
++  u16 ip_size = ip_addr_version (&exp->ipfix_collector) == AF_IP6 ?
++		  sizeof (ip6_header_t) :
++		  sizeof (ip4_header_t);
++
++  return ip_size + sizeof (udp_header_t) + sizeof (ipfix_message_header_t) +
++	 sizeof (ipfix_set_header_t);
+ }
+ 
+ static void
+@@ -553,22 +558,43 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+   flow_report_main_t *frm = &flow_report_main;
+   ipfix_exporter_t *exp = pool_elt_at_index (frm->exporters, 0);
+   vlib_frame_t *f;
+-  ip4_ipfix_template_packet_t *tp;
+   ipfix_set_header_t *s;
+   ipfix_message_header_t *h;
+-  ip4_header_t *ip;
++  ip4_header_t *ip = 0;
++  ip6_header_t *ip6 = 0;
+   udp_header_t *udp;
+   flowprobe_record_t flags = fm->context[which].flags;
+   u32 my_cpu_number = vm->thread_index;
++  bool is_ip6 = ip_addr_version (&exp->ipfix_collector) == AF_IP6;
++  u16 ip_size = is_ip6 ? sizeof (*ip6) : sizeof (*ip);
++  u32 lookup_node_index =
++    is_ip6 ? ip6_lookup_node.index : ip4_lookup_node.index;
+ 
+   /* Fill in header */
+   flow_report_stream_t *stream;
+ 
+   /* Nothing to send */
+   if (fm->context[which].next_record_offset_per_worker[my_cpu_number] <=
+-      flowprobe_get_headersize ())
++      flowprobe_get_headersize (exp))
+     return;
+ 
++  /* The exporter was disabled after these records were buffered */
++  if (PREDICT_FALSE (ip_address_is_zero (&exp->ipfix_collector) ||
++		     ip_address_is_zero (&exp->src_address)))
++    {
++      u32 bi0 = vlib_get_buffer_index (vm, b0);
++
++      vlib_buffer_free (vm, &bi0, 1);
++      fm->context[which].buffers_per_worker[my_cpu_number] = 0;
++      fm->context[which].next_record_offset_per_worker[my_cpu_number] =
++	flowprobe_get_headersize (exp);
++      return;
++    }
++
++  /* flowprobe_get_buffer () discards buffers built for the other family */
++  ASSERT (fm->context[which].header_size_per_worker[my_cpu_number] ==
++	  flowprobe_get_headersize (exp));
++
+   u32 i, index = vec_len (exp->streams);
+   for (i = 0; i < index; i++)
+     if (exp->streams[i].domain_id == 1)
+@@ -583,18 +609,33 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+     }
+   stream = &exp->streams[index];
+ 
+-  tp = vlib_buffer_get_current (b0);
+-  ip = (ip4_header_t *) & tp->ip4;
+-  udp = (udp_header_t *) (ip + 1);
++  if (is_ip6)
++    {
++      ip6 = vlib_buffer_get_current (b0);
++      udp = (udp_header_t *) (ip6 + 1);
++
++      ip6->ip_version_traffic_class_and_flow_label =
++	clib_host_to_net_u32 (6 << 28);
++      ip6->hop_limit = 254;
++      ip6->protocol = IP_PROTOCOL_UDP;
++      ip6->src_address = exp->src_address.ip.ip6;
++      ip6->dst_address = exp->ipfix_collector.ip.ip6;
++    }
++  else
++    {
++      ip = vlib_buffer_get_current (b0);
++      udp = (udp_header_t *) (ip + 1);
++
++      ip->ip_version_and_header_length = 0x45;
++      ip->ttl = 254;
++      ip->protocol = IP_PROTOCOL_UDP;
++      ip->flags_and_fragment_offset = 0;
++      ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
++      ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
++    }
+   h = (ipfix_message_header_t *) (udp + 1);
+   s = (ipfix_set_header_t *) (h + 1);
+ 
+-  ip->ip_version_and_header_length = 0x45;
+-  ip->ttl = 254;
+-  ip->protocol = IP_PROTOCOL_UDP;
+-  ip->flags_and_fragment_offset = 0;
+-  ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
+-  ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
+   udp->src_port = clib_host_to_net_u16 (stream->src_port);
+   udp->dst_port = clib_host_to_net_u16 (exp->collector_port);
+   udp->checksum = 0;
+@@ -609,34 +650,52 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+   h->sequence_number = stream->sequence_number++;
+   h->sequence_number = clib_host_to_net_u32 (h->sequence_number);
+ 
+-  s->set_id_length = ipfix_set_id_length (fm->template_reports[flags],
+-					  b0->current_length -
+-					  (sizeof (*ip) + sizeof (*udp) +
+-					   sizeof (*h)));
+-  h->version_length = version_length (b0->current_length -
+-				      (sizeof (*ip) + sizeof (*udp)));
++  s->set_id_length = ipfix_set_id_length (
++    fm->template_reports[flags],
++    b0->current_length - (ip_size + sizeof (*udp) + sizeof (*h)));
++  h->version_length =
++    version_length (b0->current_length - (ip_size + sizeof (*udp)));
+ 
+-  ip->length = clib_host_to_net_u16 (b0->current_length);
++  if (is_ip6)
++    {
++      int bogus_length = 0;
+ 
+-  ip->checksum = ip4_header_checksum (ip);
+-  udp->length = clib_host_to_net_u16 (b0->current_length - sizeof (*ip));
++      udp->length = clib_host_to_net_u16 (b0->current_length - ip_size);
++      ip6->payload_length = udp->length;
+ 
+-  if (exp->udp_checksum)
+-    {
+-      /* RFC 7011 section 10.3.2. */
+-      udp->checksum = ip4_tcp_udp_compute_checksum (vm, b0, ip);
++      /* RFC 8200 section 8.1: mandatory over IPv6, whatever udp_checksum */
++      udp->checksum =
++	ip6_tcp_udp_icmp_compute_checksum (vm, b0, ip6, &bogus_length);
+       if (udp->checksum == 0)
+ 	udp->checksum = 0xffff;
+     }
++  else
++    {
++      ip->length = clib_host_to_net_u16 (b0->current_length);
++
++      ip->checksum = ip4_header_checksum (ip);
++      udp->length = clib_host_to_net_u16 (b0->current_length - ip_size);
++
++      if (exp->udp_checksum)
++	{
++	  /* RFC 7011 section 10.3.2. */
++	  udp->checksum = ip4_tcp_udp_compute_checksum (vm, b0, ip);
++	  if (udp->checksum == 0)
++	    udp->checksum = 0xffff;
++	}
++
++      ASSERT (ip4_header_checksum_is_valid (ip));
++    }
+ 
+-  ASSERT (ip4_header_checksum_is_valid (ip));
++  /* The collector's table may have changed since the buffer was started */
++  vnet_buffer (b0)->sw_if_index[VLIB_TX] = exp->fib_index;
+ 
+   /* Find or allocate a frame */
+   f = fm->context[which].frames_per_worker[my_cpu_number];
+   if (PREDICT_FALSE (f == 0))
+     {
+       u32 *to_next;
+-      f = vlib_get_frame_to_node (vm, ip4_lookup_node.index);
++      f = vlib_get_frame_to_node (vm, lookup_node_index);
+       fm->context[which].frames_per_worker[my_cpu_number] = f;
+       u32 bi0 = vlib_get_buffer_index (vm, b0);
+ 
+@@ -646,14 +705,14 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+       f->n_vectors = 1;
+     }
+ 
+-  vlib_put_frame_to_node (vm, ip4_lookup_node.index, f);
++  vlib_put_frame_to_node (vm, lookup_node_index, f);
+   vlib_node_increment_counter (vm, flowprobe_output_l2_node.index,
+ 			       FLOWPROBE_ERROR_EXPORTED_PACKETS, 1);
+ 
+   fm->context[which].frames_per_worker[my_cpu_number] = 0;
+   fm->context[which].buffers_per_worker[my_cpu_number] = 0;
+   fm->context[which].next_record_offset_per_worker[my_cpu_number] =
+-    flowprobe_get_headersize ();
++    flowprobe_get_headersize (exp);
+ }
+ 
+ static vlib_buffer_t *
+@@ -664,10 +723,29 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
+   vlib_buffer_t *b0;
+   u32 bi0;
+   u32 my_cpu_number = vm->thread_index;
++  u16 header_size = flowprobe_get_headersize (exp);
+ 
+   /* Find or allocate a buffer */
+   b0 = fm->context[which].buffers_per_worker[my_cpu_number];
+ 
++  /*
++   * The buffer reserves room for the IP header of the collector family it
++   * was started for. After a change to the other family its records sit at
++   * the wrong offset for the new header, so drop it instead of sending it.
++   */
++  if (PREDICT_FALSE (
++	b0 != 0 && fm->context[which].header_size_per_worker[my_cpu_number] !=
++		     header_size))
++    {
++      if (fm->context[which].next_record_offset_per_worker[my_cpu_number] >
++	  fm->context[which].header_size_per_worker[my_cpu_number])
++	vlib_node_increment_counter (vm, flowprobe_output_l2_node.index,
++				     FLOWPROBE_ERROR_COLLECTOR_AF_CHANGED, 1);
++      bi0 = vlib_get_buffer_index (vm, b0);
++      vlib_buffer_free (vm, &bi0, 1);
++      b0 = fm->context[which].buffers_per_worker[my_cpu_number] = 0;
++    }
++
+   /* Need to allocate a buffer? */
+   if (PREDICT_FALSE (b0 == 0))
+     {
+@@ -683,13 +761,13 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
+ 	vlib_get_buffer (vm, bi0);
+ 
+       b0->current_data = 0;
+-      b0->current_length = flowprobe_get_headersize ();
++      b0->current_length = header_size;
+       b0->flags |=
+ 	(VLIB_BUFFER_TOTAL_LENGTH_VALID | VNET_BUFFER_F_FLOW_REPORT);
+       vnet_buffer (b0)->sw_if_index[VLIB_RX] = 0;
+-      vnet_buffer (b0)->sw_if_index[VLIB_TX] = exp->fib_index;
+       fm->context[which].next_record_offset_per_worker[my_cpu_number] =
+ 	b0->current_length;
++      fm->context[which].header_size_per_worker[my_cpu_number] = header_size;
+     }
+ 
+   return b0;
+@@ -706,17 +784,18 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   bool collect_l4 = false;
+   flowprobe_variant_t which = e->key.which;
+   flowprobe_record_t flags = fm->context[which].flags;
+-  u16 offset =
+-    fm->context[which].next_record_offset_per_worker[my_cpu_number];
+-
+-  if (offset < flowprobe_get_headersize ())
+-    offset = flowprobe_get_headersize ();
++  u16 offset;
+ 
++  /* Before reading the offset: this may drop a buffer of the other family */
+   b0 = flowprobe_get_buffer (vm, which);
+   /* No available buffer, what to do... */
+   if (b0 == 0)
+     return;
+ 
++  offset = fm->context[which].next_record_offset_per_worker[my_cpu_number];
++  if (offset < flowprobe_get_headersize (exp))
++    offset = flowprobe_get_headersize (exp);
++
+   if (flags & FLOW_RECORD_L3)
+     {
+       collect_ip4 = which == FLOW_VARIANT_L2_IP4 || which == FLOW_VARIANT_IP4;
+diff --git a/src/vnet/ipfix-export/flow_api.c b/src/vnet/ipfix-export/flow_api.c
+index 0b287335b..40d30f8f9 100644
+--- a/src/vnet/ipfix-export/flow_api.c
++++ b/src/vnet/ipfix-export/flow_api.c
+@@ -71,6 +71,7 @@ vl_api_set_ipfix_exporter_t_internal (
+   ipfix_exporter_t *exp;
+   vl_api_registration_t *reg;
+   ip_address_t collector, src;
++  ip_address_family_t af;
+   u16 collector_port = UDP_DST_PORT_ipfix;
+   u32 path_mtu;
+   u32 template_interval;
+@@ -83,61 +84,51 @@ vl_api_set_ipfix_exporter_t_internal (
+   if (!reg)
+     return VNET_API_ERROR_UNIMPLEMENTED;
+ 
+-  if (use_index_0)
+-    {
+-      /*
+-       * In this case we update the existing exporter. There is no delete
+-       * for exp[0]
+-       */
+-      exp = &frm->exporters[0];
++  /* ip_address_decode2 leaves the output untouched for an unknown family */
++  if (ip_address_family_decode (mp_collector_address->af, &af))
++    return VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
++  ip_address_decode2 (mp_collector_address, &collector);
++  if (ip_address_family_decode (mp_src_address->af, &af))
++    return VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
++  ip_address_decode2 (mp_src_address, &src);
+ 
+-      /* Collector address must be IPv4 for exp[0] */
+-      collector.version = AF_IP4;
+-      ip4_address_decode (mp_collector_address->un.ip4, &collector.ip.ip4);
+-    }
+-  else
++  /* There is no delete for exp[0] */
++  if (!use_index_0 && !is_create)
+     {
+-      ip_address_decode2 (mp_collector_address, &collector);
+-      if (is_create)
+-	{
+-	  exp = vnet_ipfix_exporter_lookup (&collector);
+-	  if (!exp)
+-	    {
+-	      /* Create a new exporter instead of updating an existing one */
+-	      if (pool_elts (frm->exporters) >= IPFIX_EXPORTERS_MAX)
+-		return VNET_API_ERROR_INVALID_VALUE;
+-	      pool_get (frm->exporters, exp);
+-	    }
+-	}
+-      else
+-	{
+-	  /* Delete the exporter */
+-	  exp = vnet_ipfix_exporter_lookup (&collector);
+-	  if (!exp)
+-	    return VNET_API_ERROR_NO_SUCH_ENTRY;
++      /* Delete the exporter */
++      exp = vnet_ipfix_exporter_lookup (&collector);
++      if (!exp)
++	return VNET_API_ERROR_NO_SUCH_ENTRY;
+ 
+-	  pool_put (frm->exporters, exp);
+-	  return 0;
+-	}
++      pool_put (frm->exporters, exp);
++      return 0;
+     }
+ 
+   collector_port = ntohs (mp_collector_port);
+   if (collector_port == (u16) ~ 0)
+     collector_port = UDP_DST_PORT_ipfix;
+-  ip_address_decode2 (mp_src_address, &src);
+-  fib_id = ntohl (mp_vrf_id);
+ 
+-  ip4_main_t *im = &ip4_main;
++  /*
++   * A zero collector disables exp[0]. Its family used to be ignored, so a
++   * client may send one that differs from src: take the family of src.
++   */
++  if (use_index_0 && ip_address_is_zero (&collector))
++    {
++      ip_address_reset (&collector);
++      ip_addr_version (&collector) = ip_addr_version (&src);
++    }
++
++  fib_id = ntohl (mp_vrf_id);
+   if (fib_id == ~0)
+     {
+       fib_index = ~0;
+     }
+   else
+     {
+-      uword *p = hash_get (im->fib_index_by_table_id, fib_id);
+-      if (!p)
++      fib_index = fib_table_find (
++	ip_address_family_to_fib_proto (ip_addr_version (&collector)), fib_id);
++      if (fib_index == ~0)
+ 	return VNET_API_ERROR_NO_SUCH_FIB;
+-      fib_index = p[0];
+     }
+ 
+   path_mtu = ntohl (mp_path_mtu);
+@@ -163,6 +154,24 @@ vl_api_set_ipfix_exporter_t_internal (
+   if (path_mtu < 68)
+     return VNET_API_ERROR_INVALID_VALUE;
+ 
++  /* After all checks, so a rejected create leaves no new exporter behind */
++  if (use_index_0)
++    {
++      /* In this case we update the existing exporter */
++      exp = &frm->exporters[0];
++    }
++  else
++    {
++      exp = vnet_ipfix_exporter_lookup (&collector);
++      if (!exp)
++	{
++	  /* Create a new exporter instead of updating an existing one */
++	  if (pool_elts (frm->exporters) >= IPFIX_EXPORTERS_MAX)
++	    return VNET_API_ERROR_INVALID_VALUE;
++	  pool_get (frm->exporters, exp);
++	}
++    }
++
+   /* Calculate how much header data we need. */
+   if (collector.version == AF_IP4)
+     ip_header_size = sizeof (ip4_header_t);
+@@ -192,6 +201,17 @@ vl_api_set_ipfix_exporter_t_internal (
+   return 0;
+ }
+ 
++/* fib_index belongs to the table of the collector's address family */
++static u32
++ipfix_exporter_vrf_id (const ipfix_exporter_t *exp)
++{
++  if (exp->fib_index == ~0)
++    return ~0;
++  return fib_table_get_table_id (
++    exp->fib_index,
++    ip_address_family_to_fib_proto (ip_addr_version (&exp->ipfix_collector)));
++}
++
+ static void
+ vl_api_set_ipfix_exporter_t_handler (vl_api_set_ipfix_exporter_t *mp)
+ {
+@@ -226,8 +246,6 @@ vl_api_ipfix_exporter_dump_t_handler (vl_api_ipfix_exporter_dump_t * mp)
+   ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
+   vl_api_registration_t *reg;
+   vl_api_ipfix_exporter_details_t *rmp;
+-  ip4_main_t *im = &ip4_main;
+-  u32 vrf_id;
+ 
+   reg = vl_api_client_index_to_registration (mp->client_index);
+   if (!reg)
+@@ -243,11 +261,7 @@ vl_api_ipfix_exporter_dump_t_handler (vl_api_ipfix_exporter_dump_t * mp)
+   rmp->collector_port = htons (exp->collector_port);
+   ip_address_encode2 (&exp->src_address, &rmp->src_address);
+ 
+-  if (exp->fib_index == ~0)
+-    vrf_id = ~0;
+-  else
+-    vrf_id = im->fibs[exp->fib_index].ft_table_id;
+-  rmp->vrf_id = htonl (vrf_id);
++  rmp->vrf_id = htonl (ipfix_exporter_vrf_id (exp));
+   rmp->path_mtu = htonl (exp->path_mtu);
+   rmp->template_interval = htonl (exp->template_interval);
+   rmp->udp_checksum = (exp->udp_checksum != 0);
+@@ -259,18 +273,11 @@ static void
+ ipfix_all_fill_details (vl_api_ipfix_all_exporter_details_t *rmp,
+ 			ipfix_exporter_t *exp)
+ {
+-  ip4_main_t *im = &ip4_main;
+-  u32 vrf_id;
+-
+   ip_address_encode2 (&exp->ipfix_collector, &rmp->collector_address);
+   rmp->collector_port = htons (exp->collector_port);
+   ip_address_encode2 (&exp->src_address, &rmp->src_address);
+ 
+-  if (exp->fib_index == ~0)
+-    vrf_id = ~0;
+-  else
+-    vrf_id = im->fibs[exp->fib_index].ft_table_id;
+-  rmp->vrf_id = htonl (vrf_id);
++  rmp->vrf_id = htonl (ipfix_exporter_vrf_id (exp));
+   rmp->path_mtu = htonl (exp->path_mtu);
+   rmp->template_interval = htonl (exp->template_interval);
+   rmp->udp_checksum = (exp->udp_checksum != 0);
+diff --git a/src/vnet/ipfix-export/flow_report.c b/src/vnet/ipfix-export/flow_report.c
+index 7d94b4aa6..b5b20eba4 100644
+--- a/src/vnet/ipfix-export/flow_report.c
++++ b/src/vnet/ipfix-export/flow_report.c
+@@ -19,6 +19,7 @@
+ #include <vnet/ipfix-export/flow_report.h>
+ #include <vnet/api_errno.h>
+ #include <vnet/udp/udp.h>
++#include <vnet/fib/fib_table.h>
+ 
+ flow_report_main_t flow_report_main;
+ 
+@@ -767,8 +768,9 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+   flow_report_main_t *frm = &flow_report_main;
+   ip_address_t collector = IP_ADDRESS_V4_ALL_0S, src = IP_ADDRESS_V4_ALL_0S;
+   u16 collector_port = UDP_DST_PORT_ipfix;
+-  u32 fib_id;
++  u32 fib_id = ~0;
+   u32 fib_index = ~0;
++  bool fib_id_set = false;
+ 
+   u32 path_mtu = 512;		// RFC 7011 section 10.3.3.
+   u32 template_interval = 20;
+@@ -778,22 +780,15 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+ 
+   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+     {
+-      if (unformat (input, "collector %U", unformat_ip4_address,
+-		    &collector.ip.ip4))
++      if (unformat (input, "collector %U", unformat_ip_address, &collector))
+ 	;
+       else if (unformat (input, "port %U", unformat_udp_port,
+ 			 &collector_port))
+ 	;
+-      else if (unformat (input, "src %U", unformat_ip4_address, &src.ip.ip4))
++      else if (unformat (input, "src %U", unformat_ip_address, &src))
+ 	;
+       else if (unformat (input, "fib-id %u", &fib_id))
+-	{
+-	  ip4_main_t *im = &ip4_main;
+-	  uword *p = hash_get (im->fib_index_by_table_id, fib_id);
+-	  if (!p)
+-	    return clib_error_return (0, "fib ID %d doesn't exist\n", fib_id);
+-	  fib_index = p[0];
+-	}
++	fib_id_set = true;
+       else if (unformat (input, "path-mtu %u", &path_mtu))
+ 	;
+       else if (unformat (input, "template-interval %u", &template_interval))
+@@ -804,6 +799,22 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+ 	break;
+     }
+ 
++  /* A zero collector disables the exporter: take the family of src */
++  if (ip_address_is_zero (&collector))
++    {
++      ip_address_reset (&collector);
++      ip_addr_version (&collector) = ip_addr_version (&src);
++    }
++
++  /* The table ID is resolved in the collector's address family */
++  if (fib_id_set)
++    {
++      fib_index = fib_table_find (
++	ip_address_family_to_fib_proto (ip_addr_version (&collector)), fib_id);
++      if (fib_index == ~0)
++	return clib_error_return (0, "fib ID %d doesn't exist\n", fib_id);
++    }
++
+   /*
+    * If the collector address is set then the src must be too.
+    * Collector address can be set to 0 to disable exporter
+@@ -843,16 +854,17 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+   exp->template_interval = template_interval;
+   exp->udp_checksum = udp_checksum;
+ 
+-  if (collector.ip.ip4.as_u32)
++  if (!ip_address_is_zero (&exp->ipfix_collector))
+     vlib_cli_output (vm,
+ 		     "Collector %U, src address %U, "
+ 		     "fib index %d, path MTU %u, "
+ 		     "template resend interval %us, "
+ 		     "udp checksum %s",
+-		     format_ip4_address, &exp->ipfix_collector.ip.ip4,
+-		     format_ip4_address, &exp->src_address.ip.ip4, fib_index,
++		     format_ip_address, &exp->ipfix_collector,
++		     format_ip_address, &exp->src_address, fib_index,
+ 		     path_mtu, template_interval,
+-		     udp_checksum ? "enabled" : "disabled");
++		     (udp_checksum || ip_addr_version (&collector) == AF_IP6) ?
++		       "enabled" : "disabled");
+   else
+     vlib_cli_output (vm, "IPFIX Collector is disabled");
+ 
+@@ -864,8 +876,8 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+ VLIB_CLI_COMMAND (set_ipfix_exporter_command, static) = {
+     .path = "set ipfix exporter",
+     .short_help = "set ipfix exporter "
+-                  "collector <ip4-address> [port <port>] "
+-                  "src <ip4-address> [fib-id <fib-id>] "
++                  "collector <ip-address> [port <port>] "
++                  "src <ip-address> [fib-id <fib-id>] "
+                   "[path-mtu <path-mtu>] "
+                   "[template-interval <template-interval>] "
+                   "[udp-checksum]",
