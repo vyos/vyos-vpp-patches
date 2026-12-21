@@ -1,0 +1,214 @@
+From 1142be78f515d253e4fc0d8c50540c3d001bdf83 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 13:27:05 -0700
+Subject: [PATCH] tests: T8406: validate flowprobe export packets stay within
+ path-mtu
+
+---
+ test/test_flowprobe.py | 133 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 114 insertions(+), 19 deletions(-)
+
+diff --git a/test/test_flowprobe.py b/test/test_flowprobe.py
+index aa2c77939..ff7f9bb99 100644
+--- a/test/test_flowprobe.py
++++ b/test/test_flowprobe.py
+@@ -1658,8 +1658,10 @@ class CollectorIP6(MethodHolder):
+     def tearDownClass(cls):
+         super(CollectorIP6, cls).tearDownClass()
+ 
+-    def verify_ip6_export(self, p):
++    def verify_ip6_export(self, p, mtu=None):
+         """IPFIX message to the IPv6 collector with valid headers"""
++        if mtu is not None:
++            self.assertLessEqual(len(p[IPv6]), mtu)
+         self.assertEqual(p[IPv6].version, 6)
+         self.assertEqual(p[IPv6].tc, 0)
+         self.assertEqual(p[IPv6].fl, 0)
+@@ -1675,8 +1677,10 @@ class CollectorIP6(MethodHolder):
+         self.assertEqual(p[IPFIX].length, len(p[IPFIX]))
+         self.assertEqual(p[IPFIX].observationDomainID, 1)
+ 
+-    def verify_ip4_export(self, p):
++    def verify_ip4_export(self, p, mtu=None):
+         """IPFIX message to the IPv4 collector with valid headers"""
++        if mtu is not None:
++            self.assertLessEqual(len(p[IP]), mtu)
+         self.assertEqual(p[IP].version, 4)
+         self.assertEqual(p[IP].proto, 17)
+         self.assertEqual(p[IP].src, self.pg0.local_ip4)
+@@ -1905,30 +1909,40 @@ class CollectorIP6(MethodHolder):
+         finally:
+             ipfix.remove_vpp_config()
+ 
+-    def decode_sports(self, pkts, verify):
+-        """Verify IPFIX packets of one collector and return the exported sports"""
++    def decode_records(self, pkts, verify):
++        """Verify IPFIX packets of one collector and return the decoded records"""
+         decoder = IPFIXDecoder()
+         for p in pkts:
+             verify(p)
+             if p.haslayer(Template):
+                 decoder.add_template(p.getlayer(Template))
+-        sports = []
++        records = []
+         for p in pkts:
+             if p.haslayer(Data):
+-                for record in decoder.decode_data_set(p.getlayer(Set)):
+-                    sports.append(int(binascii.hexlify(record[7]), 16))
+-        return sports
++                records.extend(decoder.decode_data_set(p.getlayer(Set)))
++        return records
++
++    def decode_sports(self, pkts, verify):
++        """Verify IPFIX packets of one collector and return the exported sports"""
++        return [
++            int(binascii.hexlify(r[7]), 16) for r in self.decode_records(pkts, verify)
++        ]
+ 
+     def test_collector_family_switch(self):
+         """IPv4 to IPv6 to IPv4 collector switches with records in flight"""
+         err = (
+             "/err/flowprobe-output-l2/Export buffers dropped on collector family change"
+         )
+-        n_flows = 40
++        # Two records fit in a packet at this path-mtu for either collector,
++        # so an odd number of flows leaves exactly one buffered at a switch
++        n_flows = 41
+         bursts = {"v4 before": 10000, "v6": 20000, "v4 after": 30000}
++        mtu = 256
+ 
+         self.pg_enable_capture(self.pg_interfaces)
+-        ipfix = VppCFLOW(test=self, intf="pg8", datapath="ip4", layer="l2 l3 l4")
++        ipfix = VppCFLOW(
++            test=self, intf="pg8", datapath="ip4", layer="l2 l3 l4", mtu=mtu
++        )
+         ipfix.add_vpp_config()
+         try:
+             self.wait_for_templates(self.pg0, 1)
+@@ -1948,17 +1962,27 @@ class CollectorIP6(MethodHolder):
+             self.send_packets(src_if=self.pg7, dst_if=self.pg8)
+             self.vapi.ipfix_flush()
+ 
+-            # The template is sent again to the IPv4 collector after the switch
+-            v4_pkts = self.wait_for_templates(self.pg0, 2)
++            def burst(name):
++                return set(range(bursts[name], bursts[name] + n_flows))
++
++            # The template is sent again to the IPv4 collector after the switch,
++            # and the flush delivers the last burst some time after its reply
++            deadline = time.time() + 5
++            while True:
++                v4_pkts = self.wait_for_templates(self.pg0, 2)
++                v4_sports = self.decode_sports(
++                    v4_pkts, lambda p: self.verify_ip4_export(p, mtu)
++                )
++                if burst("v4 after") <= set(v4_sports) or time.time() > deadline:
++                    break
++                self.sleep(0.2)
+             cap = self.collector._get_capture(1)
+             v6_pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
+             self.assertFalse([p for p in v4_pkts if p.haslayer(IPv6)])
+ 
+-            v4_sports = self.decode_sports(v4_pkts, self.verify_ip4_export)
+-            v6_sports = self.decode_sports(v6_pkts, self.verify_ip6_export)
+-
+-            def burst(name):
+-                return set(range(bursts[name], bursts[name] + n_flows))
++            v6_sports = self.decode_sports(
++                v6_pkts, lambda p: self.verify_ip6_export(p, mtu)
++            )
+ 
+             # No record twice, and none to a collector that was not configured
+             self.assertEqual(len(v4_sports), len(set(v4_sports)))
+@@ -1967,18 +1991,89 @@ class CollectorIP6(MethodHolder):
+             self.assertTrue(set(v6_sports) <= burst("v6"))
+             self.assertTrue(burst("v4 after") <= set(v4_sports))
+ 
+-            # Records still buffered at a switch are dropped, and only those
++            # Each switch wakes the export process, which restarts its 5 s
++            # periodic flush, so the one record buffered at a switch is dropped
++            # unless a step took that long. No other record is lost.
+             lost = len(burst("v4 before") - set(v4_sports)) + len(
+                 burst("v6") - set(v6_sports)
+             )
+             n_dropped = self.statistics.get_err_counter(err) - dropped
++            self.assertGreater(n_dropped, 0)
+             self.assertLessEqual(n_dropped, 2)
+-            self.assertEqual(lost > 0, n_dropped > 0)
++            self.assertEqual(lost, n_dropped)
+             self.assertGreater(len(set(v4_sports) & burst("v4 before")), 0)
+             self.assertGreater(len(v6_sports), 0)
+         finally:
+             ipfix.remove_vpp_config()
+ 
++    def flows(self, datapath, ip_ver, first_sport, count):
++        """count one-packet UDP flows through the given datapath"""
++        src_if, dst_if = {
++            "l2": (self.pg1, self.pg2),
++            "ip4": (self.pg7, self.pg8),
++            "ip6": (self.pg5, self.pg6),
++        }[datapath]
++        ip = (
++            IP(src=src_if.remote_ip4, dst=dst_if.remote_ip4)
++            if ip_ver == "v4"
++            else IPv6(src=src_if.remote_ip6, dst=dst_if.remote_ip6)
++        )
++        self.pkts = [
++            Ether(dst=src_if.local_mac, src=src_if.remote_mac)
++            / ip
++            / UDP(sport=first_sport + i, dport=4321)
++            / Raw(b"\xa5" * 100)
++            for i in range(count)
++        ]
++        self.send_packets(src_if=src_if, dst_if=dst_if)
++
++    def check_path_mtu(self, family, datapath, layer, ip_ver, mtu, n_flows=30):
++        """All records arrive and no export packet exceeds path-mtu"""
++        intf = {"l2": "pg2", "ip4": "pg8", "ip6": "pg6"}[datapath]
++        if family == "v6":
++            cflow, collector = VppCFLOW6, self.collector
++            verify = self.verify_ip6_export
++        else:
++            cflow, collector = VppCFLOW, self.pg0
++            verify = self.verify_ip4_export
++        n_templates = 3 if datapath == "l2" else 1
++
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = cflow(test=self, intf=intf, datapath=datapath, layer=layer, mtu=mtu)
++        ipfix.add_vpp_config()
++        try:
++            self.wait_for_templates(collector, n_templates)
++
++            self.flows(datapath, ip_ver, 60000, n_flows)
++            self.vapi.ipfix_flush()
++            self.sleep(1, "wait for the flush")
++            cap = collector._get_capture(1)
++            pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
++
++            records = self.decode_records(pkts, lambda p: verify(p, mtu))
++            self.assertEqual(len(records), n_flows)
++            if "l4" in layer:
++                sports = sorted(int(binascii.hexlify(r[7]), 16) for r in records)
++                self.assertEqual(sports, list(range(60000, 60000 + n_flows)))
++        finally:
++            ipfix.remove_vpp_config()
++
++    def test_path_mtu(self):
++        """export packets stay within path-mtu for both collector families"""
++        # path-mtu values where the next record used to overrun it
++        for family, datapath, layer, ip_ver, mtu in (
++            ("v4", "ip4", "l3", "v4", 197),
++            ("v6", "ip4", "l3", "v4", 217),
++            ("v4", "ip6", "l3", "v6", 256),
++            ("v6", "ip6", "l3", "v6", 200),
++            ("v4", "l2", "l2 l3 l4", "v6", 220),
++            ("v6", "l2", "l2 l3 l4", "v6", 240),
++            ("v6", "ip6", "l2 l3 l4", "v6", 1450),
++            ("v6", "ip4", "l2 l3 l4", "v4", 512),
++        ):
++            with self.subTest(family=family, datapath=datapath, layer=layer, mtu=mtu):
++                self.check_path_mtu(family, datapath, layer, ip_ver, mtu)
++
+     def test_ip6_collector_disable(self):
+         """an IPv6 collector is disabled and enabled again"""
+         self.pg_enable_capture(self.pg_interfaces)
