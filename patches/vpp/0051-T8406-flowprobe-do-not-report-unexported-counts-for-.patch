@@ -1,0 +1,77 @@
+From 57cc36d02a54142e7b489e59df0ded621b5934f0 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Sat, 12 Dec 2026 00:30:45 -0700
+Subject: [PATCH] T8406: flowprobe: do not report unexported counts for another
+ flow
+
+An export fails when no buffer can be allocated, leaving the flow's
+counts in its entry. A hash collision, the next packet in stateless
+mode, or a new flow given the pool slot of a deleted one then reuses
+that entry for a different flow, which reported the old flow's packets
+and octets as its own. The path-mtu flush added another way for an
+export to fail.
+
+Clear the counts when an entry is taken for a new flow. The lost record
+is already counted as a buffer allocation error.
+---
+ src/plugins/flowprobe/node.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index 8db8cd51c..c6e144c04 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -363,6 +363,14 @@ flowprobe_lookup (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex,
+   return 0;
+ }
+ 
++static_always_inline void
++flowprobe_entry_reset_counters (flowprobe_entry_t *e)
++{
++  e->packetcount = 0;
++  e->octetcount = 0;
++  e->prot.tcp.flags = 0;
++}
++
+ flowprobe_entry_t *
+ flowprobe_create (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex)
+ {
+@@ -378,6 +386,8 @@ flowprobe_create (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex)
+   *poolindex = e - fm->pool_per_worker[my_cpu_number];
+   fm->hash_per_worker[my_cpu_number][h] = *poolindex;
+ 
++  /* pool_get does not clear a reused slot, which may hold unexported counts */
++  flowprobe_entry_reset_counters (e);
+   e->key = *k;
+ 
+   if (fm->passive_timer > 0)
+@@ -527,6 +537,8 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 	  /* Flush data and clean up entry for reuse. */
+ 	  if (e->packetcount)
+ 	    flowprobe_export_entry (vm, e);
++	  /* Without a buffer the export fails: drop the old flow's counts */
++	  flowprobe_entry_reset_counters (e);
+ 	  e->key = k;
+ 	  e->flow_start = timestamp;
+ 	  vlib_node_increment_counter (vm, node->node_index,
+@@ -542,6 +554,8 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
+   else
+     {
+       e = &fm->stateless_entry[my_cpu_number];
++      /* Counts left here by a failed export belong to the previous packet */
++      flowprobe_entry_reset_counters (e);
+       e->key = k;
+     }
+ 
+@@ -869,10 +883,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   ASSERT (offset - start == record_len);
+ 
+   /* Reset per flow-export counters */
+-  e->packetcount = 0;
+-  e->octetcount = 0;
++  flowprobe_entry_reset_counters (e);
+   e->last_exported = vlib_time_now (vm);
+-  e->prot.tcp.flags = 0;
+ 
+   b0->current_length = offset;
+ 

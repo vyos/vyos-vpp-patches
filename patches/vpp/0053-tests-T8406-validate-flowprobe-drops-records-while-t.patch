@@ -1,0 +1,52 @@
+From aa08f7edf3ad201ecd1f897bb342b70b2f28eb5c Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Sat, 12 Dec 2026 01:57:42 -0700
+Subject: [PATCH] tests: T8406: validate flowprobe drops records while the
+ exporter is disabled
+
+The disable test keeps one capture from before the re-enable until the
+flush is delivered, and requires that only the flow seen after the
+re-enable reaches the collector.
+---
+ test/test_flowprobe.py | 23 +++++++++++------------
+ 1 file changed, 11 insertions(+), 12 deletions(-)
+
+diff --git a/test/test_flowprobe.py b/test/test_flowprobe.py
+index ff7f9bb99..459a7903c 100644
+--- a/test/test_flowprobe.py
++++ b/test/test_flowprobe.py
+@@ -2109,23 +2109,22 @@ class CollectorIP6(MethodHolder):
+                 )
+ 
+             def enabled():
++                # One capture from before the re-enable to after the flush, so
++                # a record of the burst sent while disabled cannot be missed
+                 self.pg_enable_capture([self.collector])
+                 VppCFLOW6.enable_exporter(ipfix)
+-                pkts = self.wait_for_templates(self.collector, 1)
+-                decoder = IPFIXDecoder()
+-                for p in pkts:
+-                    self.verify_ip6_export(p)
+-                    if p.haslayer(Template):
+-                        decoder.add_template(p.getlayer(Template))
+-                        template_id = p[Template].templateID
+-                self.pg_enable_capture([self.collector])
++                self.wait_for_templates(self.collector, 1)
+                 self.pkts = self.ip4_flows(50000, 1)
+                 self.send_packets(src_if=self.pg7, dst_if=self.pg8)
+                 self.vapi.ipfix_flush()
+-                cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
+-                self.verify_ip6_export(cflow)
+-                records = decoder.decode_data_set(cflow.getlayer(Set))
+-                self.assertIn(50000, [int(binascii.hexlify(r[7]), 16) for r in records])
++                deadline = time.time() + 5
++                while True:
++                    pkts = self.wait_for_templates(self.collector, 1)
++                    sports = self.decode_sports(pkts, self.verify_ip6_export)
++                    if 50000 in sports or time.time() > deadline:
++                        break
++                    self.sleep(0.2)
++                self.assertEqual(sports, [50000])
+ 
+             disabled("api")
+             enabled()

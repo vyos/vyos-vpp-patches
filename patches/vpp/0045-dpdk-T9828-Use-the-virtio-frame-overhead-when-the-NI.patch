@@ -1,4 +1,4 @@
-From 9f319684314a4a79127d729c7e3ef24883d9a02d Mon Sep 17 00:00:00 2001
+From a944e4cec0b4723c6162f10abefb7a16cb3ebcec Mon Sep 17 00:00:00 2001
 From: Nataliia Solomko <natalirs1985@gmail.com>
 Date: Wed, 16 Dec 2026 18:03:12 +0200
 Subject: [PATCH] dpdk: T9828: Use the virtio frame overhead when the NIC has a

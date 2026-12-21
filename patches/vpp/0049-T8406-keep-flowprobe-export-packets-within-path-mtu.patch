@@ -1,0 +1,144 @@
+From 1d043a5263358ffb2bb69f1894de5b8bf28772d3 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 13:18:28 -0700
+Subject: [PATCH] T8406: keep flowprobe export packets within path-mtu
+
+flowprobe sent a buffer once the template size (not the next record)
+no longer fit under path-mtu. Records longer than their template, such
+as IPv4 or IPv6 with only L3 recorded, could then push a packet past
+path-mtu: by up to 4 bytes for IPv4 flows and 28 for IPv6 flows, with
+either collector family.
+
+Now the buffer is sent when the next record would not fit, using the
+larger of the template and record sizes, so packing is unchanged where
+records are shorter than their template. A record is also not added to
+a buffer that a lowered path-mtu leaves no room in.
+
+Note: IPFIX records cannot be split across packets. If the configured
+path-mtu is smaller than the encapsulation headers plus a single
+record, that single-record packet will still be sent and will exceed
+the path-mtu.
+---
+ src/plugins/flowprobe/node.c | 66 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 61 insertions(+), 5 deletions(-)
+
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index c2083e213..8db8cd51c 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -159,6 +159,26 @@ flowprobe_get_variant (flowprobe_variant_t which,
+  */
+ #define NTP_TIMESTAMP 2208988800LU
+ 
++/* What each of the flowprobe_*_add () functions writes */
++#define FLOWPROBE_KEY_SIZE(f) STRUCT_SIZE_OF (flowprobe_key_t, f)
++#define FLOWPROBE_COMMON_LEN                                                  \
++  (FLOWPROBE_KEY_SIZE (rx_sw_if_index) +                                      \
++   FLOWPROBE_KEY_SIZE (tx_sw_if_index) + sizeof (u8) /* direction */ +        \
++   sizeof (u64) /* packetDeltaCount */ +                                      \
++   4 * sizeof (u32) /* flow start and end: seconds, fraction */)
++#define FLOWPROBE_L2_LEN                                                      \
++  (FLOWPROBE_KEY_SIZE (src_mac) + FLOWPROBE_KEY_SIZE (dst_mac) +              \
++   FLOWPROBE_KEY_SIZE (ethertype))
++#define FLOWPROBE_IP4_LEN                                                     \
++  (2 * sizeof (ip4_address_t) + FLOWPROBE_KEY_SIZE (protocol) +               \
++   sizeof (u64) /* octetDeltaCount */)
++#define FLOWPROBE_IP6_LEN                                                     \
++  (2 * sizeof (ip6_address_t) + FLOWPROBE_KEY_SIZE (protocol) +               \
++   sizeof (u64) /* octetDeltaCount */)
++#define FLOWPROBE_L4_LEN                                                      \
++  (FLOWPROBE_KEY_SIZE (src_port) + FLOWPROBE_KEY_SIZE (dst_port) +            \
++   sizeof (u16) /* tcpControlBits */)
++
+ static inline u32
+ flowprobe_common_add (vlib_buffer_t * to_b, flowprobe_entry_t * e, u16 offset)
+ {
+@@ -773,6 +793,16 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
+   return b0;
+ }
+ 
++static_always_inline u16
++flowprobe_record_len (bool collect_l2, bool collect_ip4, bool collect_ip6,
++		      bool collect_l4)
++{
++  return FLOWPROBE_COMMON_LEN + (collect_l2 ? FLOWPROBE_L2_LEN : 0) +
++	 (collect_ip6 ? FLOWPROBE_IP6_LEN : 0) +
++	 (collect_ip4 ? FLOWPROBE_IP4_LEN : 0) +
++	 (collect_l4 ? FLOWPROBE_L4_LEN : 0);
++}
++
+ static void
+ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+ {
+@@ -784,7 +814,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   bool collect_l4 = false;
+   flowprobe_variant_t which = e->key.which;
+   flowprobe_record_t flags = fm->context[which].flags;
+-  u16 offset;
++  u16 offset, start, record_len;
++  u16 header_size = flowprobe_get_headersize (exp);
+ 
+   /* Before reading the offset: this may drop a buffer of the other family */
+   b0 = flowprobe_get_buffer (vm, which);
+@@ -793,8 +824,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+     return;
+ 
+   offset = fm->context[which].next_record_offset_per_worker[my_cpu_number];
+-  if (offset < flowprobe_get_headersize (exp))
+-    offset = flowprobe_get_headersize (exp);
++  if (offset < header_size)
++    offset = header_size;
+ 
+   if (flags & FLOW_RECORD_L3)
+     {
+@@ -805,7 +836,26 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+     {
+       collect_l4 = (which != FLOW_VARIANT_L2);
+     }
++  record_len = flowprobe_record_len (flags & FLOW_RECORD_L2, collect_ip4,
++				     collect_ip6, collect_l4);
++
++  /*
++   * After an MTU reduction, a worker may still have records buffered under
++   * the old limit. Flush them before adding a record that would exceed the
++   * new limit. If a single record cannot fit in an empty buffer, it is still
++   * exported and may exceed the configured MTU.
++   */
++  if (PREDICT_FALSE (offset > header_size &&
++		     offset + record_len > exp->path_mtu))
++    {
++      flowprobe_export_send (vm, b0, which);
++      b0 = flowprobe_get_buffer (vm, which);
++      if (b0 == 0)
++	return;
++      offset = header_size;
++    }
+ 
++  start = offset;
+   offset += flowprobe_common_add (b0, e, offset);
+ 
+   if (flags & FLOW_RECORD_L2)
+@@ -816,6 +866,7 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+     offset += flowprobe_l3_ip4_add (b0, e, offset);
+   if (collect_l4)
+     offset += flowprobe_l4_add (b0, e, offset);
++  ASSERT (offset - start == record_len);
+ 
+   /* Reset per flow-export counters */
+   e->packetcount = 0;
+@@ -826,8 +877,13 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   b0->current_length = offset;
+ 
+   fm->context[which].next_record_offset_per_worker[my_cpu_number] = offset;
+-  /* Time to flush the buffer? */
+-  if (offset + fm->template_size[flags] > exp->path_mtu)
++  /*
++   * Time to flush the buffer? Every record of this variant has the same
++   * length, so send now if the next one would not fit. Use the larger of
++   * the record length and template size to determine if it fits after the
++   * offset.
++   */
++  if (offset + clib_max (fm->template_size[flags], record_len) > exp->path_mtu)
+     flowprobe_export_send (vm, b0, which);
+ }
+ 
