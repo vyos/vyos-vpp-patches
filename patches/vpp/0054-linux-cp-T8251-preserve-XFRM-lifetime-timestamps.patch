@@ -1,0 +1,87 @@
+From 27fe55b74732fc7c520c6b22f67afd2a3f9f7650 Mon Sep 17 00:00:00 2001
+From: mhannis <60040465+mhannis@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:09:12 -0500
+Subject: [PATCH] linux-cp: T8251: preserve XFRM lifetime timestamps during SA
+ counter sync
+
+The NEWAE updates introduced in patch 0027 set bytes and packets but
+leave add_time and use_time zero. Linux copies all four fields from
+XFRMA_LTIME_VAL into the current SA lifetime. Losing the installation
+time can cause a recently installed SA to expire prematurely.
+
+Retain the timestamps from the XFRM SA notification or dump. When
+VPP handles the first packets, approximate first use once at the
+first nonempty sync. Skip counter export if the installation time
+is missing and retry a first-use clock failure on the next sync.
+
+This leaves the counter cadence and the byte/packet expiry checks
+unchanged.
+---
+ src/plugins/linux-cp/lcp_ipsec.c | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/src/plugins/linux-cp/lcp_ipsec.c b/src/plugins/linux-cp/lcp_ipsec.c
+index 1396810..5ce60b5 100644
+--- a/src/plugins/linux-cp/lcp_ipsec.c
++++ b/src/plugins/linux-cp/lcp_ipsec.c
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include <linux-cp/lcp_xfrm.h>
++#include <time.h>
+ 
+ #define NL_XFRM_DBG(...)  vlib_log_debug (lcp_xfrm_logger, __VA_ARGS__)
+ #define NL_XFRM_INFO(...) vlib_log_notice (lcp_xfrm_logger, __VA_ARGS__)
+@@ -146,6 +147,8 @@ uword *tun_idx_by_sel_daddr;
+ 
+ typedef struct sa_counter_sync
+ {
++  u64 add_time;
++  u64 use_time;
+   u64 last_synced_bytes;
+   u64 last_synced_packets;
+   u8 expired;
+@@ -1073,6 +1076,16 @@ nl_xfrm_sa_add (struct xfrmnl_sa *sa)
+   lifetime.tun_sw_if_idx = ~0;
+   clib_memset (&lifetime.sync, 0, sizeof (lifetime.sync));
+ 
++  /* Linux replaces the whole current lifetime on XFRM_MSG_NEWAE. */
++  unsigned long long bytes, packets, added, used;
++  if (xfrmnl_sa_get_curlifetime (sa, &bytes, &packets, &added, &used) == 0)
++    {
++      lifetime.sync.add_time = added;
++      lifetime.sync.use_time = used;
++    }
++  if (!lifetime.sync.add_time)
++    NL_XFRM_WARN ("Missing add_time for SA %x, skipping counter sync", id);
++
+   proto =
+     (50 == xfrmnl_sa_get_proto (sa)) ? IPSEC_PROTOCOL_ESP : IPSEC_PROTOCOL_AH;
+   ip_family = xfrmnl_sa_get_family (sa);
+@@ -1820,6 +1833,17 @@ lcp_xfrm_send_newae (ipsec_sa_t *sa, sa_life_limits_t *life, u64 total_bytes,
+   newae_req.nla.nla_len = NLA_HDRLEN + sizeof (struct xfrm_lifetime_cur);
+   newae_req.nla.nla_type = XFRMA_LTIME_VAL;
+ 
++  /* VPP bypasses the kernel datapath. Approximate first use once, at
++   * the first nonempty sync, unless Linux already supplied it. */
++  if (total_packets && !life->sync.use_time)
++    {
++      time_t now = time (NULL);
++      if (now == (time_t) -1 || (u64) now < life->sync.add_time)
++	return 0;
++      life->sync.use_time = (u64) now;
++    }
++  newae_req.ltime.add_time = life->sync.add_time;
++  newae_req.ltime.use_time = life->sync.use_time;
+   newae_req.ltime.bytes = total_bytes;
+   newae_req.ltime.packets = total_packets;
+ 
+@@ -1830,7 +1854,7 @@ static inline void
+ lcp_xfrm_sync_sa_counter (ipsec_sa_t *sa, sa_life_limits_t *life,
+ 			  vlib_counter_t *count)
+ {
+-  if (life->sync.expired)
++  if (life->sync.expired || !life->sync.add_time)
+     return;
+ 
+   if (count->bytes == life->sync.last_synced_bytes &&
