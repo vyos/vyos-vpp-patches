@@ -1,7 +1,7 @@
 From 27fe55b74732fc7c520c6b22f67afd2a3f9f7650 Mon Sep 17 00:00:00 2001
 From: mhannis <60040465+mhannis@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 10:09:12 -0500
-Subject: [PATCH] linux-cp: T8251: preserve XFRM lifetime timestamps during SA
+Subject: [PATCH] linux-cp: T9895: preserve XFRM lifetime timestamps during SA
  counter sync
 
 The NEWAE updates introduced in patch 0027 set bytes and packets but
