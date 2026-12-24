@@ -1,6 +1,6 @@
-From ac548d3fb4e191e16e998dabd51ea23b0bae7fd9 Mon Sep 17 00:00:00 2001
+From 931b28ab669bb5639533bba2e4a0b9c35bafc9d6 Mon Sep 17 00:00:00 2001
 From: mhannis <60040465+mhannis@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 11:00:36 -0500
+Date: Thu, 24 Dec 2026 11:09:42 -0500
 Subject: [PATCH] linux-cp: T9887: reconcile IPsec tunnel protection across
  XFRM rekeys
 
@@ -8,32 +8,26 @@ Keep the full request ID on deletion. Reconcile live inbound SAs for the tunnel 
 
 OpenAI Codex assisted with implementation and testing.
 ---
- src/plugins/linux-cp/lcp_ipsec.c | 166 ++++++++++++++++++++++++++++++-
- 1 file changed, 164 insertions(+), 2 deletions(-)
+ src/plugins/linux-cp/lcp_ipsec.c | 167 ++++++++++++++++++++++++++++++-
+ 1 file changed, 165 insertions(+), 2 deletions(-)
 
 diff --git a/src/plugins/linux-cp/lcp_ipsec.c b/src/plugins/linux-cp/lcp_ipsec.c
-index 1396810..d23a940 100644
+index 1396810..f0e91f0 100644
 --- a/src/plugins/linux-cp/lcp_ipsec.c
 +++ b/src/plugins/linux-cp/lcp_ipsec.c
-@@ -15,6 +15,7 @@
-  */
- 
- #include <linux-cp/lcp_xfrm.h>
-+#include <vnet/ipsec/ipsec_funcs.h>
- 
- #define NL_XFRM_DBG(...)  vlib_log_debug (lcp_xfrm_logger, __VA_ARGS__)
- #define NL_XFRM_INFO(...) vlib_log_notice (lcp_xfrm_logger, __VA_ARGS__)
-@@ -642,6 +643,9 @@ find_tunnel_db (ip_address_t *saddr, ip_address_t *daddr, u8 dir, u8 is_ipv6)
+@@ -642,6 +642,11 @@ find_tunnel_db (ip_address_t *saddr, ip_address_t *daddr, u8 dir, u8 is_ipv6)
    return tun->sw_if_index;
  }
  
++#include <vnet/ipsec/ipsec_funcs.h>
++
 +static int lcp_xfrm_bind_inputs (u32 sw_if_index, ipsec_sa_t *out, u32 reqid,
 +                                 const u32 *retiring);
 +
  static inline void
  lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
  			u32 sa_id, u8 is_ipv6, struct xfrmnl_sa *sa)
-@@ -652,7 +656,7 @@ lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
+@@ -652,7 +657,7 @@ lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
    u32 sw_if_index = ~0;
    int rv;
    u8 *s = NULL;
@@ -42,7 +36,7 @@ index 1396810..d23a940 100644
  
    if (dir)
      return;
-@@ -675,11 +679,24 @@ lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
+@@ -675,11 +680,24 @@ lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
        if (!itp || (itp->itp_sw_if_index != sw_if_index))
  	continue;
        sao = ipsec_sa_get (itp->itp_out_sa);
@@ -67,7 +61,7 @@ index 1396810..d23a940 100644
    rv = ipsec_tun_protect_update (sw_if_index, NULL, sa_out, sa_ins);
    if (rv)
      {
-@@ -742,7 +759,13 @@ nl_xfrm_sa_del (struct xfrmnl_sa *sa)
+@@ -742,7 +760,13 @@ nl_xfrm_sa_del (struct xfrmnl_sa *sa)
      }
    else
      {
@@ -82,7 +76,7 @@ index 1396810..d23a940 100644
        NL_XFRM_INFO ("ipsec sa %x del success %U -> %U", id, format_ip_address,
  		    &saddr, format_ip_address, &daddr);
      }
-@@ -911,12 +934,115 @@ lcp_xfrm_create_ipip_tunnel (struct xfrmnl_sa *sa, int *sw_if_index,
+@@ -911,12 +935,115 @@ lcp_xfrm_create_ipip_tunnel (struct xfrmnl_sa *sa, int *sw_if_index,
    return 0;
  }
  
@@ -198,7 +192,7 @@ index 1396810..d23a940 100644
  
    if (dir == 0)
      {
-@@ -1562,6 +1688,12 @@ lcp_xfrm_tun_update_fib (u32 sa_id, ip_address_t *sel_daddr,
+@@ -1562,6 +1689,12 @@ lcp_xfrm_tun_update_fib (u32 sa_id, ip_address_t *sel_daddr,
      return;
    sw_if_index = ((sa_life_limits_t *) p[0])->tun_sw_if_idx;
  
@@ -211,7 +205,7 @@ index 1396810..d23a940 100644
    pol.tun_sw_if_idx = sw_if_index;
    vec_add1 (pols, pol);
    if (!is_ipv6)
-@@ -1627,6 +1759,36 @@ nl_xfrm_sp_add (struct xfrmnl_sp *sp, u8 num)
+@@ -1627,6 +1760,36 @@ nl_xfrm_sp_add (struct xfrmnl_sp *sp, u8 num)
  
    if (IS_ROUTE_MODE_ENABLED)
      {
