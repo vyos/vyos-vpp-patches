@@ -1,0 +1,49 @@
+From be12b9828cea0afbeb80a0caee550e53a76c5f4f Mon Sep 17 00:00:00 2001
+From: mhannis <60040465+mhannis@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:43:00 -0500
+Subject: [PATCH] linux-cp: T9883: honor the configured XFRM interface type
+
+The %s unformatter skips the token when its output pointer is null.
+This leaves the subsequent string comparison without a name and
+makes an explicit IPIP choice select IPsec.
+
+Store the parsed name, honor both documented interface types, and
+reject an unsupported name. Free the vector on either path.
+---
+ src/plugins/linux-cp/lcp_xfrm_nl.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/src/plugins/linux-cp/lcp_xfrm_nl.c b/src/plugins/linux-cp/lcp_xfrm_nl.c
+index e714858..8fc88d1 100644
+--- a/src/plugins/linux-cp/lcp_xfrm_nl.c
++++ b/src/plugins/linux-cp/lcp_xfrm_nl.c
+@@ -531,7 +531,7 @@ static clib_error_t *
+ lcp_xfrm_itf_pair_config (vlib_main_t *vm, unformat_input_t *input)
+ {
+   u32 buf_size, batch_size, batch_delay_ms;
+-  char *tunnel_name = NULL;
++  u8 *tunnel_name = NULL;
+ 
+   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+     {
+@@ -543,11 +543,17 @@ lcp_xfrm_itf_pair_config (vlib_main_t *vm, unformat_input_t *input)
+ 	lcp_xfrm_nl_set_batch_size (batch_size);
+       else if (unformat (input, "nl-batch-delay-ms %u", &batch_delay_ms))
+ 	lcp_xfrm_nl_set_batch_delay (batch_delay_ms);
+-      else if (unformat (input, "interface %s", tunnel_name))
++      else if (unformat (input, "interface %s", &tunnel_name))
+ 	{
+-	  if (!clib_strcmp (tunnel_name, "ipsec"))
++	  if (!clib_strcmp ((char *) tunnel_name, "ipsec"))
+ 	    nm->interface_type = NL_INTERFACE_TYPE_IPSEC;
+-
++	  else if (!clib_strcmp ((char *) tunnel_name, "ipip"))
++	    nm->interface_type = NL_INTERFACE_TYPE_IPIP;
++	  else
++	    {
++	      vec_free (tunnel_name);
++	      return clib_error_return (0, "expected interface ipsec or ipip");
++	    }
+ 	  vec_free (tunnel_name);
+ 	}
+       else
