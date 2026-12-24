@@ -1,0 +1,483 @@
+From a66980b9aae4b537de321a612e43be960a5fb1f0 Mon Sep 17 00:00:00 2001
+From: mhannis <60040465+mhannis@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:34:49 -0500
+Subject: [PATCH] linux-cp: T9887: reconcile IPsec tunnel protection across
+ XFRM rekeys
+
+Keep the full request ID on deletion. Reconcile the live input SAs
+and preserve explicit worker ownership when switching outputs.
+
+Track the policy SPI. For wildcard policies keep the active output
+until retirement, then accept only one matching live successor.
+Withdraw routes and protection on last selector removal but defer
+interface release until the last referencing SA is gone. Rebuild
+protection on policy restoration and release retired records.
+
+OpenAI Codex assisted with implementation and testing.
+---
+ src/plugins/linux-cp/lcp_ipsec.c | 346 +++++++++++++++++++++++++++----
+ 1 file changed, 308 insertions(+), 38 deletions(-)
+
+diff --git a/src/plugins/linux-cp/lcp_ipsec.c b/src/plugins/linux-cp/lcp_ipsec.c
+index 1396810..2243041 100644
+--- a/src/plugins/linux-cp/lcp_ipsec.c
++++ b/src/plugins/linux-cp/lcp_ipsec.c
+@@ -170,8 +170,12 @@ typedef struct sa_life_limits
+ typedef struct policy_db
+ {
+   int tun_sw_if_idx;
++  u32 policy_spi;
+ } policy_db_t;
+ 
++/* A withdrawn interface stays allocated only while its SAs own it. */
++static uword *withdrawn_by_sw_if_index;
++
+ typedef struct sa_expire_req
+ {
+   struct nlmsghdr nlmsg_hdr;
+@@ -642,6 +646,94 @@ find_tunnel_db (ip_address_t *saddr, ip_address_t *daddr, u8 dir, u8 is_ipv6)
+   return tun->sw_if_index;
+ }
+ 
++#include <vnet/ipsec/ipsec_funcs.h>
++
++static int lcp_xfrm_bind_inputs (u32 sw_if_index, ipsec_sa_t *out, u32 reqid,
++                                 const u32 *retiring);
++
++static ipsec_tun_protect_t *lcp_xfrm_protection (u32 sw_if_index);
++static void lcp_xfrm_release_interface (u32 sw_if_index);
++
++/* A pinned selector must never be silently converted to a wildcard. */
++typedef enum
++{
++  LCP_XFRM_NO_POLICY,
++  LCP_XFRM_WILDCARD,
++  LCP_XFRM_PINNED,
++} lcp_xfrm_selection_t;
++
++static lcp_xfrm_selection_t
++lcp_xfrm_selection (u32 sw_if_index, u32 *spi)
++{
++  hash_pair_t *pair;
++  lcp_xfrm_selection_t selection = LCP_XFRM_NO_POLICY;
++  hash_foreach_pair (pair, tun_idx_by_sel_daddr, {
++    policy_db_t *pol = (policy_db_t *) pair->value[0];
++    if (pol->tun_sw_if_idx == sw_if_index)
++      {
++        if (pol->policy_spi)
++          {
++            if (spi)
++              *spi = pol->policy_spi;
++            return LCP_XFRM_PINNED;
++          }
++        selection = LCP_XFRM_WILDCARD;
++      }
++  });
++  return selection;
++}
++
++/* SPI zero names no particular SA. Keep the active one until retirement,
++ * then require one unambiguous replacement. SPI order has no meaning. */
++static ipsec_sa_t *
++lcp_xfrm_select_out (u32 sw_if_index, u32 reqid, ip_address_t *src,
++                     ip_address_t *dst, ipsec_protocol_t protocol, u32 spi,
++                     ipsec_sa_t *active, ipsec_sa_t *retiring)
++{
++  ipsec_main_t *im = &ipsec_main;
++  ipsec_sa_t *match = NULL;
++  u32 index;
++  u8 ambiguous = 0;
++
++  pool_foreach_index (index, im->sa_pool)
++    {
++      ipsec_sa_t *candidate = ipsec_sa_get (index);
++      if (candidate == retiring || ipsec_sa_is_set_IS_INBOUND (candidate) ||
++          candidate->protocol != protocol || (spi && candidate->spi != spi) ||
++          ip_address_cmp (&candidate->tunnel.t_src, src) ||
++          ip_address_cmp (&candidate->tunnel.t_dst, dst))
++        continue;
++      uword *p = hash_get (lifetime_by_sa_id, candidate->id);
++      if (!p)
++        continue;
++      sa_life_limits_t *life = (sa_life_limits_t *) p[0];
++      if (life->reqid != reqid || life->tun_sw_if_idx != sw_if_index ||
++          life->sync.expired)
++        continue;
++      if (candidate == active)
++        return active;
++      if (match)
++        ambiguous = 1;
++      match = candidate;
++    }
++  return ambiguous ? NULL : match;
++}
++
++static int
++lcp_xfrm_activate_out (u32 sw_if_index, u32 reqid, ipsec_sa_t *out,
++                       ipsec_sa_t *active)
++{
++  ipsec_sa_outb_rt_t *next = ipsec_sa_get_outb_rt (out);
++  if (active && active != out && next &&
++      next->thread_index == (clib_thread_index_t) ~0)
++    {
++      ipsec_sa_outb_rt_t *rt = ipsec_sa_get_outb_rt (active);
++      if (rt && rt->thread_index > 0 && rt->thread_index <= vlib_num_workers ())
++        ipsec_sa_bind (out->id, rt->thread_index - 1, true);
++    }
++  return lcp_xfrm_bind_inputs (sw_if_index, out, reqid, NULL);
++}
++
+ static inline void
+ lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
+ 			u32 sa_id, u8 is_ipv6, struct xfrmnl_sa *sa)
+@@ -652,9 +744,9 @@ lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
+   u32 sw_if_index = ~0;
+   int rv;
+   u8 *s = NULL;
+-  u8 instance = xfrmnl_sa_get_reqid (sa);
++  u32 instance = xfrmnl_sa_get_reqid (sa);
+ 
+-  if (dir)
++  if (dir && nm->interface_type == NL_INTERFACE_TYPE_IPIP)
+     return;
+ 
+   if (nm->interface_type == NL_INTERFACE_TYPE_IPIP)
+@@ -675,11 +767,42 @@ lcp_xfrm_update_tunnel (ip_address_t *saddr, ip_address_t *daddr, u8 dir,
+       if (!itp || (itp->itp_sw_if_index != sw_if_index))
+ 	continue;
+       sao = ipsec_sa_get (itp->itp_out_sa);
++      if (nm->interface_type != NL_INTERFACE_TYPE_IPIP)
++        {
++          if (dir)
++            {
++              if (sao->id != sa_id)
++                return;
++              if (lcp_xfrm_selection (sw_if_index, NULL) == LCP_XFRM_WILDCARD)
++                {
++                  ipsec_sa_t *next = lcp_xfrm_select_out (
++                    sw_if_index, instance, saddr, daddr, sao->protocol, 0,
++                    NULL, sao);
++                  if (next && !lcp_xfrm_activate_out (sw_if_index, instance,
++                                                       next, sao))
++                    return;
++                }
++              /* Never leave the retiring output locked in protection. */
++              if (ipsec_tun_protect_del (sw_if_index, NULL))
++                NL_XFRM_ERR ("Failed to retire output on %u", sw_if_index);
++              return;
++            }
++          /* The delete event is still in the lifetime map until unlock. */
++          if (ip_address_cmp (&sao->tunnel.t_src, daddr) ||
++              ip_address_cmp (&sao->tunnel.t_dst, saddr))
++            return;
++          rv = lcp_xfrm_bind_inputs (sw_if_index, sao, instance, &sa_id);
++          if (rv)
++            NL_XFRM_ERR ("Failed to retire inbound SA on %u (%d)", sw_if_index, rv);
++          return;
++        }
+       sa_out = sao->id;
+       FOR_EACH_IPSEC_PROTECT_INPUT_SA (
+ 	itp, sai, if (sa_id != sai->id) vec_add1 (sa_ins, sai->id);)
+     }
+ 
++  if (nm->interface_type != NL_INTERFACE_TYPE_IPIP)
++    return; /* No protection exists for this instance. */
+   rv = ipsec_tun_protect_update (sw_if_index, NULL, sa_out, sa_ins);
+   if (rv)
+     {
+@@ -742,7 +865,15 @@ nl_xfrm_sa_del (struct xfrmnl_sa *sa)
+     }
+   else
+     {
+-      hash_unset (lifetime_by_sa_id, id);
++      uword *entry = hash_get (lifetime_by_sa_id, id);
++      if (entry)
++        {
++          sa_life_limits_t *retired = (sa_life_limits_t *) entry[0];
++          hash_unset (lifetime_by_sa_id, id);
++          if (hash_get (withdrawn_by_sw_if_index, retired->tun_sw_if_idx))
++            lcp_xfrm_release_interface (retired->tun_sw_if_idx);
++          vec_free (retired);
++        }
+       NL_XFRM_INFO ("ipsec sa %x del success %U -> %U", id, format_ip_address,
+ 		    &saddr, format_ip_address, &daddr);
+     }
+@@ -911,12 +1042,103 @@ lcp_xfrm_create_ipip_tunnel (struct xfrmnl_sa *sa, int *sw_if_index,
+   return 0;
+ }
+ 
++/* In route mode a responder may install both SAs well before the new
++ * outbound policy is activated. Preserve the previous egress SA until the
++ * kernel policy selects its successor. Accept both ingress SPIs meanwhile. */
++static ipsec_tun_protect_t *
++lcp_xfrm_protection (u32 sw_if_index)
++{
++  ipsec_tun_protect_t *itp;
++  pool_foreach (itp, ipsec_tun_protect_pool)
++    if (itp->itp_sw_if_index == sw_if_index)
++      return itp;
++  return NULL;
++}
++
++/* Route-based XFRM can delete and recreate a policy while the old and
++ * replacement inbound SAs coexist. A consumed reverse-SA hint, or the
++ * current protection alone, is not a complete list of live input SAs.
++ * Rebuild from owned SAs on the main thread. Keep the selected egress SA.
++ * IPIP and policy-mode users retain their original path. */
++static int
++lcp_xfrm_bind_inputs (u32 sw_if_index, ipsec_sa_t *out, u32 reqid,
++                      const u32 *retiring)
++{
++  ipsec_sa_t *in;
++  u32 *ids = NULL;
++  u32 index;
++  ipsec_main_t *im = &ipsec_main;
++  ipsec_tun_protect_t *current = lcp_xfrm_protection (sw_if_index);
++
++  pool_foreach_index (index, im->sa_pool)
++    {
++      in = ipsec_sa_get (index);
++      if (!ipsec_sa_is_set_IS_INBOUND (in) ||
++          (retiring && in->id == *retiring) || in->protocol != out->protocol ||
++          ip_address_cmp (&out->tunnel.t_src, &in->tunnel.t_dst) ||
++          ip_address_cmp (&out->tunnel.t_dst, &in->tunnel.t_src))
++        continue;
++      uword *p = hash_get (lifetime_by_sa_id, in->id);
++      if (!p)
++        continue;
++      sa_life_limits_t *life = (sa_life_limits_t *) p[0];
++      if (life->reqid != reqid || life->tun_sw_if_idx != sw_if_index ||
++          life->sync.expired)
++        continue;
++      if (vec_len (ids) == ITP_MAX_N_SA_IN)
++        {
++          vec_free (ids);
++          return VNET_API_ERROR_LIMIT_EXCEEDED;
++        }
++      vec_add1 (ids, in->id);
++    }
++
++  /* The last real input may be removed, but never create an empty pair. */
++  if (!retiring && !vec_len (ids))
++    return current ? VNET_API_ERROR_INVALID_VALUE : 0;
++
++  if (current && ipsec_sa_get (current->itp_out_sa)->id == out->id &&
++      current->itp_n_sa_in == vec_len (ids))
++    {
++      u32 i;
++      for (i = 0; i < vec_len (ids); i++)
++        if (ipsec_sa_get (current->itp_in_sas[i])->id != ids[i])
++          break;
++      if (i == vec_len (ids))
++        {
++          vec_free (ids);
++          return 0;
++        }
++    }
++  return ipsec_tun_protect_update (sw_if_index, NULL, out->id, ids);
++}
++
+ static inline void
+ lcp_xfrm_protect_tunnel (int sw_if_index, u8 is_ipv6, u32 sa_id, u8 dir,
+ 			 ip_address_t *saddr, ip_address_t *daddr, u32 reqid)
+ {
+   u32 sa_out = 0, sa_in = 0, *sa_ins = NULL;
+   ipsec_sa_t *sa;
++  ipsec_tun_protect_t *current = lcp_xfrm_protection (sw_if_index);
++  if (nm->interface_type != NL_INTERFACE_TYPE_IPIP)
++    {
++      ipsec_sa_t *out = current ? ipsec_sa_get (current->itp_out_sa) : NULL;
++      if (!current)
++        {
++          ipsec_sa_t *added = get_sa_by_sa_id (sa_id);
++          u32 spi = 0;
++          if (!added || hash_get (withdrawn_by_sw_if_index, sw_if_index))
++            return;
++          /* A policy may arrive between the outbound and inbound SAs. */
++          lcp_xfrm_selection (sw_if_index, &spi);
++          out = lcp_xfrm_select_out (sw_if_index, reqid, dir ? saddr : daddr,
++                                     dir ? daddr : saddr, added->protocol, spi,
++                                     NULL, NULL);
++        }
++      if (out && lcp_xfrm_bind_inputs (sw_if_index, out, reqid, NULL))
++        NL_XFRM_ERR ("Failed to bind inbound SAs on %u", sw_if_index);
++      return;
++    }
+ 
+   if (dir == 0)
+     {
+@@ -1469,47 +1691,59 @@ lcp_xfrm_tun_cfg_destroy_by_sa_id (u32 sa_id)
+     NL_XFRM_ERR ("Tunnel deletion failure (err: %d)", rv);
+ }
+ 
+-static inline void
+-lcp_xfrm_tun_cfg_destroy (ip_address_t *sel_daddr, u8 sel_daddr_prefix,
+-			  u8 is_ipv6)
++static void
++lcp_xfrm_release_interface (u32 sw_if_index)
+ {
+-  int sw_if_index;
+-  uword *p = NULL;
+   int rv;
+-
+-  if (!is_ipv6)
+-    p = hash_get (tun_idx_by_sel_daddr, sel_daddr->ip.ip4.as_u32);
++  if (nm->interface_type != NL_INTERFACE_TYPE_IPIP)
++    {
++      hash_pair_t *pair;
++      hash_foreach_pair (pair, lifetime_by_sa_id, {
++        sa_life_limits_t *life = (sa_life_limits_t *) pair->value[0];
++        if (life->tun_sw_if_idx == sw_if_index)
++          return;
++      });
++      hash_unset (withdrawn_by_sw_if_index, sw_if_index);
++    }
++  if (nm->interface_type == NL_INTERFACE_TYPE_IPIP)
++    rv = ipip_del_tunnel (sw_if_index);
+   else
+-    p = hash_get (tun_idx_by_sel_daddr,
+-		  ip6_address_hash_to_u32 (&sel_daddr->ip.ip6));
++    rv = ipsec_itf_delete (sw_if_index);
++  if (rv)
++    NL_XFRM_ERR ("Tunnel deletion failure (err: %d)", rv);
++  return;
++}
+ 
++static inline void
++lcp_xfrm_tun_cfg_destroy (ip_address_t *sel_daddr, u8 sel_daddr_prefix,
++                          u8 is_ipv6)
++{
++  u32 selector = is_ipv6 ? ip6_address_hash_to_u32 (&sel_daddr->ip.ip6) :
++                           sel_daddr->ip.ip4.as_u32;
++  uword *p = hash_get (tun_idx_by_sel_daddr, selector);
+   if (!p)
+     return;
+-  sw_if_index = ((policy_db_t *) p[0])->tun_sw_if_idx;
+-
++  policy_db_t *pol = (policy_db_t *) p[0];
++  u32 sw_if_index = pol->tun_sw_if_idx;
++  hash_unset (tun_idx_by_sel_daddr, selector);
++  vec_free (pol);
+   if (sw_if_index == ~0)
+     return;
+   fib_entry_cfg (sel_daddr, sel_daddr_prefix, sw_if_index, is_ipv6, 0);
+ 
+-  if (!is_ipv6)
+-    hash_unset (tun_idx_by_sel_daddr, sel_daddr->ip.ip4.as_u32);
+-  else
+-    hash_unset (tun_idx_by_sel_daddr, sel_daddr->ip.ip6.as_u32);
+-
+-  rv = ipsec_tun_protect_del (sw_if_index, NULL);
+-  if (rv)
++  if (nm->interface_type != NL_INTERFACE_TYPE_IPIP)
+     {
+-      NL_XFRM_ERR ("Tunnel protect del failure (err: %d)", rv);
++      if (lcp_xfrm_selection (sw_if_index, NULL) != LCP_XFRM_NO_POLICY)
++        return; /* Other selectors still use this interface. */
++      hash_set (withdrawn_by_sw_if_index, sw_if_index, 1);
++    }
++  if (lcp_xfrm_protection (sw_if_index) &&
++      ipsec_tun_protect_del (sw_if_index, NULL))
++    {
++      NL_XFRM_ERR ("Could not withdraw protection on %u", sw_if_index);
+       return;
+     }
+-
+-  if (nm->interface_type == NL_INTERFACE_TYPE_IPIP)
+-    rv = ipip_del_tunnel (sw_if_index);
+-  else
+-    rv = ipsec_itf_delete (sw_if_index);
+-  if (rv)
+-    NL_XFRM_ERR ("Tunnel deletion failure (err: %d)", rv);
+-  return;
++  lcp_xfrm_release_interface (sw_if_index);
+ }
+ 
+ static inline void
+@@ -1551,7 +1785,7 @@ nl_xfrm_sp_del (struct xfrmnl_sp *sp)
+ 
+ static inline void
+ lcp_xfrm_tun_update_fib (u32 sa_id, ip_address_t *sel_daddr,
+-			 u8 sel_daddr_prefix, u8 is_ipv6)
++			 u8 sel_daddr_prefix, u8 is_ipv6, u32 policy_spi)
+ {
+   int sw_if_index = -1;
+   uword *p = NULL;
+@@ -1562,13 +1796,22 @@ lcp_xfrm_tun_update_fib (u32 sa_id, ip_address_t *sel_daddr,
+     return;
+   sw_if_index = ((sa_life_limits_t *) p[0])->tun_sw_if_idx;
+ 
++  /* Renewing the same selector must not allocate a second policy vector. */
++  u32 selector = is_ipv6 ? ip6_address_hash_to_u32 (&sel_daddr->ip.ip6) :
++                           sel_daddr->ip.ip4.as_u32;
++  uword *prior = hash_get (tun_idx_by_sel_daddr, selector);
++  if (prior)
++    {
++      pols = (policy_db_t *) prior[0];
++      pols->policy_spi = policy_spi;
++      if (pols->tun_sw_if_idx == sw_if_index)
++        return;
++      vec_free (pols);
++    }
+   pol.tun_sw_if_idx = sw_if_index;
++  pol.policy_spi = policy_spi;
+   vec_add1 (pols, pol);
+-  if (!is_ipv6)
+-    hash_set (tun_idx_by_sel_daddr, sel_daddr->ip.ip4.as_u32, pols);
+-  else
+-    hash_set (tun_idx_by_sel_daddr,
+-	      ip6_address_hash_to_u32 (&sel_daddr->ip.ip6), pols);
++  hash_set (tun_idx_by_sel_daddr, selector, pols);
+ 
+   if (sw_if_index != ~0)
+     fib_entry_cfg (sel_daddr, sel_daddr_prefix, sw_if_index, is_ipv6, 1);
+@@ -1627,6 +1870,32 @@ nl_xfrm_sp_add (struct xfrmnl_sp *sp, u8 num)
+ 
+   if (IS_ROUTE_MODE_ENABLED)
+     {
++      if (nm->interface_type != NL_INTERFACE_TYPE_IPIP)
++        {
++          u32 reqid = xfrmnl_user_tmpl_get_reqid (u_tmpl);
++          int protocol = xfrmnl_user_tmpl_get_proto (u_tmpl);
++          u32 index = ~0;
++          u8 *name = format (NULL, "ipsec%d", reqid);
++          lcp_xfrm_is_ipsec_intf_exist (name, &index);
++          vec_free (name);
++          if (index == ~0 || (protocol != IPPROTO_ESP && protocol != IPPROTO_AH))
++            return;
++          ipsec_tun_protect_t *itp = lcp_xfrm_protection (index);
++          ipsec_sa_t *active = itp ? ipsec_sa_get (itp->itp_out_sa) : NULL;
++          ipsec_sa_t *out = lcp_xfrm_select_out (
++            index, reqid, &saddr, &daddr,
++            protocol == IPPROTO_ESP ? IPSEC_PROTOCOL_ESP : IPSEC_PROTOCOL_AH,
++            spi, active, NULL);
++          if (!out)
++            return;
++          if (lcp_xfrm_activate_out (index, reqid, out, active))
++            {
++              NL_XFRM_ERR ("Could not activate outbound SA %x", out->id);
++              return;
++            }
++          hash_unset (withdrawn_by_sw_if_index, index);
++          sa_id = out->id;
++        }
+       if (!lcp_xfrm_prefix_resolves_to_local (&sel_saddr.ip, sel_saddr_prefix,
+ 					      is_ipv6) &&
+ 	  !lcp_xfrm_prefix_resolves_to_local (&sel_daddr.ip, sel_daddr_prefix,
+@@ -1636,7 +1905,7 @@ nl_xfrm_sp_add (struct xfrmnl_sp *sp, u8 num)
+ 	   * Add a fib entry for dest tun selectors via ipipX interface.
+ 	   */
+ 	  lcp_xfrm_tun_update_fib (sa_id, &sel_daddr, sel_daddr_prefix,
+-				   is_ipv6);
++				   is_ipv6, spi);
+ 	}
+       else
+ 	{
+@@ -1911,6 +2180,7 @@ lcp_xfrm_init (vlib_main_t *vm)
+ 
+   lifetime_by_sa_id = hash_create (0, sizeof (uword));
+   tun_idx_by_sel_daddr = hash_create (0, sizeof (uword));
++  withdrawn_by_sw_if_index = hash_create (0, sizeof (uword));
+ 
+   return (NULL);
+ }
