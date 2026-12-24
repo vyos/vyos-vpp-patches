@@ -1,0 +1,29 @@
+From 4475cf00187cdbd023a92d24a72b89c4fed26a04 Mon Sep 17 00:00:00 2001
+From: mhannis <60040465+mhannis@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:55:52 -0500
+Subject: [PATCH] linux-cp: T9886: handle absent namespace names when pairing
+ interfaces
+
+Match two absent namespace names and only compare strings when both names exist. A named namespace must not match an absent one.
+
+OpenAI Codex assisted with implementation and testing.
+---
+ src/plugins/linux-cp/lcp_interface.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/plugins/linux-cp/lcp_interface.c b/src/plugins/linux-cp/lcp_interface.c
+index 2528eb1..af2b65e 100644
+--- a/src/plugins/linux-cp/lcp_interface.c
++++ b/src/plugins/linux-cp/lcp_interface.c
+@@ -277,7 +277,10 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
+   lip_db_by_phy[phy_sw_if_index] = lipi;
+   lip_db_by_host[host_sw_if_index] = lipi;
+ 
+-  if (clib_strcmp ((char *) ns, (char *) lcp_get_default_ns ()) == 0)
++  /* NULL on both sides denotes the process network namespace. */
++  u8 *default_ns = lcp_get_default_ns ();
++  if (ns == default_ns ||
++      (ns && default_ns && !clib_strcmp ((char *) ns, (char *) default_ns)))
+     {
+       hash_set (lip_db_by_vif, host_index, lipi);
+     }
